@@ -25,6 +25,16 @@ def build_cli_parser() -> argparse.ArgumentParser:
         help="Output format for headless runs.",
     )
     parser.add_argument("--resume", type=str, default=None, help="Resume a previous session by ID.")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Use the explicit offline stub adapter instead of a configured provider.",
+    )
+    parser.add_argument(
+        "--allow-headless-approval",
+        action="store_true",
+        help="Allow ASK policies to approve tool calls without interactive confirmation.",
+    )
     return parser
 
 
@@ -53,13 +63,14 @@ def run_headless(
     prompt: str,
     output_format: str = "stream-json",
     out_stream: Optional[TextIO] = None,
+    initial_messages: Optional[list[dict[str, Any]]] = None,
 ) -> ForgeExitCode:
     """Execute FORGE unattended, streaming JSONL events and returning a deterministic exit code (FR-14)."""
     stream = out_stream or sys.stdout
     emit_event(stream, "session_start", {"prompt": prompt}, output_format)
 
     try:
-        result = loop.run(user_goal=prompt)
+        result = loop.run(user_goal=prompt, initial_messages=initial_messages)
     except PermissionError as err:
         emit_event(stream, "error", {"code": "POLICY_BLOCKED", "message": str(err)}, output_format)
         return ForgeExitCode.POLICY_BLOCKED

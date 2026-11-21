@@ -1,5 +1,7 @@
 import json
 import subprocess
+import threading
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, TextIO
@@ -28,7 +30,19 @@ class MCPServer:
         self.server_name = server_name
 
     def handle_request(self, request: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
+            return {
+                "jsonrpc": "2.0",
+                "id": request.get("id") if isinstance(request, dict) else None,
+                "error": {"code": -32600, "message": "Invalid JSON-RPC 2.0 request."},
+            }
         req_id = request.get("id")
+        if req_id is None:
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "JSON-RPC request id is required."},
+            }
         method = request.get("method", "")
         params = request.get("params") or {}
 
@@ -100,12 +114,16 @@ class MCPClient:
         command: Optional[list[str]] = None,
         url: Optional[str] = None,
         http_sender: Optional[Callable[[str, dict[str, Any]], dict[str, Any]]] = None,
+        bearer_token: Optional[str] = None,
+        timeout_seconds: float = 15.0,
     ) -> None:
         self.server_name = server_name
         self.transport = transport
         self.command = command
         self.url = url
         self.http_sender = http_sender or self._default_http_post
+        self.bearer_token = bearer_token
+        self.timeout_seconds = timeout_seconds
         self._proc: Optional[subprocess.Popen] = None
         self._req_id = 0
 
@@ -115,14 +133,27 @@ class MCPClient:
 
     def _default_http_post(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
         data = json.dumps(payload).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if self.bearer_token:
+            headers["Authorization"] = f"Bearer {self.bearer_token}"
         req = urllib.request.Request(
             url,
             data=data,
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                if resp.status >= 400:
+                    raise RuntimeError(f"MCP HTTP status {resp.status}")
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"MCP HTTP {error.code}: {detail}") from error
+        except urllib.error.URLError as error:
+            raise RuntimeError(f"MCP HTTP transport error: {error.reason}") from error
+        except TimeoutError as error:
+            raise RuntimeError("MCP HTTP request timed out.") from error
 
     def connect(self) -> None:
         if self.transport == "stdio":
@@ -136,6 +167,15 @@ class MCPClient:
                 text=True,
                 encoding="utf-8",
             )
+            if self._proc.stderr is not None:
+                def _drain_stderr() -> None:
+                    try:
+                        for _line in self._proc.stderr:
+                            pass
+                    except (AttributeError, ValueError):
+                        return
+
+                threading.Thread(target=_drain_stderr, name="forge-mcp-stderr", daemon=True).start()
         elif self.transport == "http":
             if not self.url:
                 raise ValueError("http transport requires `url`.")
@@ -147,7 +187,11 @@ class MCPClient:
     def close(self) -> None:
         if self._proc and self._proc.poll() is None:
             self._proc.terminate()
-            self._proc.wait(timeout=5)
+            try:
+                self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait(timeout=5)
         self._proc = None
 
     def _send(self, method: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
@@ -160,13 +204,32 @@ class MCPClient:
             raw_line = self._proc.stdout.readline()
             if not raw_line:
                 raise RuntimeError("MCP stdio server closed connection unexpectedly.")
-            return json.loads(raw_line)
+            try:
+                response = json.loads(raw_line)
+            except json.JSONDecodeError as error:
+                raise RuntimeError("MCP stdio returned invalid JSON.") from error
+        else:
+            assert self.url is not None
+            try:
+                response = self.http_sender(self.url, payload)
+            except (RuntimeError, TimeoutError, OSError) as error:
+                raise RuntimeError(str(error)) from error
 
-        assert self.url is not None
-        return self.http_sender(self.url, payload)
+        if not isinstance(response, dict):
+            raise RuntimeError("MCP response must be a JSON object.")
+        if response.get("jsonrpc") != "2.0":
+            raise RuntimeError("MCP response is not valid JSON-RPC 2.0.")
+        if response.get("id") != payload["id"]:
+            raise RuntimeError(
+                f"MCP response id mismatch: expected {payload['id']}, got {response.get('id')}"
+            )
+        return response
 
     def list_tools(self) -> list[MCPToolDescriptor]:
-        resp = self._send("tools/list")
+        try:
+            resp = self._send("tools/list")
+        except (RuntimeError, TimeoutError, OSError) as error:
+            raise RuntimeError(f"MCP tools/list failed: {error}") from error
         tools = resp.get("result", {}).get("tools", [])
         return [
             MCPToolDescriptor(
@@ -178,7 +241,15 @@ class MCPClient:
         ]
 
     def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> ToolResult:
-        resp = self._send("tools/call", {"name": tool_name, "arguments": arguments})
+        try:
+            resp = self._send("tools/call", {"name": tool_name, "arguments": arguments})
+        except (RuntimeError, TimeoutError, OSError) as error:
+            return ToolResult(
+                ok=False,
+                error_code="MCP_ERROR",
+                error_message=str(error),
+                next_action="Check MCP server availability and transport configuration.",
+            )
         if "error" in resp:
             return ToolResult(
                 ok=False,

@@ -1,5 +1,6 @@
 import shutil
 import subprocess
+import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,6 +29,7 @@ class GitWorktreeManager:
         self.repo_root = repo_root.resolve()
         self.worktrees_base = (worktrees_base or (self.repo_root / ".forge" / "worktrees")).resolve()
         self._active: dict[str, WorktreeInfo] = {}
+        self._merge_lock = threading.Lock()
 
     def _git(self, args: list[str], cwd: Optional[Path] = None) -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -71,26 +73,24 @@ class GitWorktreeManager:
 
     def merge_worktree(self, info: WorktreeInfo) -> MergeResult:
         """Merge a subagent's branch into the main repository and detect semantic conflicts."""
-        proc = self._git(["merge", "--no-ff", "-m", f"Merge {info.branch_name}", info.branch_name])
-        if proc.returncode == 0:
+        with self._merge_lock:
+            proc = self._git(["merge", "--no-ff", "-m", f"Merge {info.branch_name}", info.branch_name])
+            if proc.returncode == 0:
+                return MergeResult(
+                    ok=True,
+                    branch_name=info.branch_name,
+                    message=f"Merged {info.branch_name} cleanly.",
+                )
+
+            diff_proc = self._git(["diff", "--name-only", "--diff-filter=U"])
+            conflicts = [line.strip() for line in diff_proc.stdout.splitlines() if line.strip()]
+            self._git(["merge", "--abort"])
             return MergeResult(
-                ok=True,
+                ok=False,
                 branch_name=info.branch_name,
-                message=f"Merged {info.branch_name} cleanly.",
+                conflicts=conflicts,
+                message=f"Merge conflict in {info.branch_name}: {', '.join(conflicts)}",
             )
-
-        # Collect conflicted files
-        diff_proc = self._git(["diff", "--name-only", "--diff-filter=U"])
-        conflicts = [line.strip() for line in diff_proc.stdout.splitlines() if line.strip()]
-
-        # Abort the conflicted merge so the main repo stays clean until resolved/escalated
-        self._git(["merge", "--abort"])
-        return MergeResult(
-            ok=False,
-            branch_name=info.branch_name,
-            conflicts=conflicts,
-            message=f"Merge conflict in {info.branch_name}: {', '.join(conflicts)}",
-        )
 
     def cleanup_worktree(self, info: WorktreeInfo, delete_branch: bool = True) -> None:
         """Remove a worktree directory and optionally delete its temporary branch."""

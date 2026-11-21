@@ -40,10 +40,26 @@ class FileToolSet:
 
     def _resolve_path(self, raw_path: str) -> Path:
         p = Path(raw_path)
-        return p.resolve() if p.is_absolute() else (self.workspace_root / p).resolve()
+        resolved = p.resolve(strict=False) if p.is_absolute() else (self.workspace_root / p).resolve(strict=False)
+        try:
+            resolved.relative_to(self.workspace_root)
+        except ValueError:
+            raise PermissionError(f"Path is outside workspace: {raw_path}")
+        return resolved
+
+    def _outside_workspace_result(self, raw_path: str) -> ToolResult:
+        return ToolResult(
+            ok=False,
+            error_code="PATH_OUTSIDE_WORKSPACE",
+            error_message=f"Refused path outside workspace: {raw_path}",
+            next_action="Use a path contained within the workspace root.",
+        )
 
     def read(self, params: ReadInput) -> ToolResult:
-        path = self._resolve_path(params.path)
+        try:
+            path = self._resolve_path(params.path)
+        except PermissionError:
+            return self._outside_workspace_result(params.path)
         if not path.is_file():
             return ToolResult(
                 ok=False,
@@ -71,7 +87,10 @@ class FileToolSet:
         )
 
     def write(self, params: WriteInput) -> ToolResult:
-        path = self._resolve_path(params.path)
+        try:
+            path = self._resolve_path(params.path)
+        except PermissionError:
+            return self._outside_workspace_result(params.path)
         if path.exists():
             stale_err = self.tracker.verify_fresh(path)
             if stale_err:
@@ -85,7 +104,10 @@ class FileToolSet:
         )
 
     def edit(self, params: EditInput) -> ToolResult:
-        path = self._resolve_path(params.path)
+        try:
+            path = self._resolve_path(params.path)
+        except PermissionError:
+            return self._outside_workspace_result(params.path)
         stale_err = self.tracker.verify_fresh(path)
         if stale_err:
             return stale_err
@@ -114,7 +136,10 @@ class FileToolSet:
         return ToolResult(ok=True, output={"path": params.path, "replacements": 1})
 
     def multi_edit(self, params: MultiEditInput) -> ToolResult:
-        path = self._resolve_path(params.path)
+        try:
+            path = self._resolve_path(params.path)
+        except PermissionError:
+            return self._outside_workspace_result(params.path)
         stale_err = self.tracker.verify_fresh(path)
         if stale_err:
             return stale_err

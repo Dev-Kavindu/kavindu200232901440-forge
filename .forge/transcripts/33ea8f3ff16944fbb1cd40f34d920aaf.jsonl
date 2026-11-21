@@ -1,0 +1,2 @@
+{"seq": 1, "timestamp_ns": 1795247262331188500, "session_id": "33ea8f3ff16944fbb1cd40f34d920aaf", "event_type": "model_call", "data": {"provider": "dry-run"}}
+{"seq": 2, "timestamp_ns": 1795247262331188500, "session_id": "33ea8f3ff16944fbb1cd40f34d920aaf", "event_type": "otel_span", "data": {"trace_id": "f73deb53c5754b0486e241b0be17358a", "span_id": "a02d920ecd1641e9", "parent_span_id": null, "name": "model.call", "start_time_ns": 1795247262330055400, "end_time_ns": 1795247262331188500, "status": "OK", "error_message": null, "attributes": {"provider": "routed"}}}

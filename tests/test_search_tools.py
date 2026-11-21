@@ -56,3 +56,17 @@ def test_todo_write_tracks_items(tmp_path: Path):
     assert res.ok is True
     assert res.output["count"] == 2
     assert len(tools.get_todos()) == 2
+
+
+def test_todo_store_persists_and_preserves_created_at(tmp_path: Path):
+    tools = SearchAndTodoToolSet(tmp_path)
+    tools.todo_write(TodoWriteInput(todos=[TodoItem(id="1", content="Build", status="pending")]))
+    first = tools.get_todos()[0]
+
+    tools.todo_write(TodoWriteInput(todos=[TodoItem(id="1", content="Build", status="completed")]))
+    second = tools.get_todos()[0]
+    assert second.created_at == first.created_at
+    assert second.updated_at >= first.updated_at
+
+    reloaded = SearchAndTodoToolSet(tmp_path)
+    assert reloaded.get_todos()[0].status == "completed"

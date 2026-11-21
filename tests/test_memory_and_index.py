@@ -1,4 +1,6 @@
 import time
+import threading
+import pytest
 from pathlib import Path
 from forge.memory.code_index import CodeIndex
 from forge.memory.forge_md import ForgeMemoryManager
@@ -60,3 +62,39 @@ def test_code_index_definitions_references_and_incremental_update(tmp_path: Path
     results = idx.semantic_search("verify jwt token")
     assert len(results) >= 1
     assert results[0][0] == "auth.py"
+
+
+def test_memory_subdir_escape_is_blocked(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    manager = ForgeMemoryManager(repo_root=repo)
+
+    with pytest.raises(ValueError, match="outside the repository"):
+        manager.remember("Do not escape", scope="subdir", subdir=Path("../outside"))
+
+
+def test_concurrent_memory_updates_are_all_persisted(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    manager = ForgeMemoryManager(repo_root=repo)
+    threads = [
+        threading.Thread(target=manager.remember, args=(f"note-{index}",))
+        for index in range(5)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    content = (repo / "FORGE.md").read_text(encoding="utf-8")
+    assert all(f"note-{index}" in content for index in range(5))
+
+
+def test_code_index_supports_generic_source_languages(tmp_path: Path):
+    (tmp_path / "main.ts").write_text("export function fetchUser() { return 1 }\n", encoding="utf-8")
+    (tmp_path / "main.go").write_text("func loadUser() {}\n", encoding="utf-8")
+
+    index = CodeIndex(tmp_path)
+    assert index.index_workspace() == 2
+    assert len(index.find_definition("fetchUser")) == 1
+    assert len(index.find_definition("loadUser")) == 1

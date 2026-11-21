@@ -11,6 +11,7 @@ PY_LANGUAGE = Language(tspython.language())
 _PY_PARSER = Parser(PY_LANGUAGE)
 
 DEFAULT_IGNORES = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
+GENERIC_LANGUAGE_SUFFIXES = {".js", ".jsx", ".ts", ".tsx", ".go", ".java", ".rs"}
 
 
 @dataclass
@@ -94,7 +95,39 @@ class CodeIndex:
 
         if abs_path.suffix == ".py":
             self._parse_python(norm_rel, raw_bytes)
+        elif abs_path.suffix in GENERIC_LANGUAGE_SUFFIXES:
+            self._parse_generic(norm_rel, raw_bytes)
         return True
+
+    def _parse_generic(self, rel_path: str, source: bytes) -> None:
+        text = source.decode("utf-8", errors="replace")
+        patterns = (
+            re.compile(r"(?m)^\s*(?:export\s+)?(?:async\s+)?(?:function|func|class|interface|struct|enum|def)\s+([A-Za-z_][A-Za-z0-9_]*)"),
+            re.compile(r"(?m)^\s*(?:public\s+|private\s+|protected\s+)?(?:class|struct|enum|interface)\s+([A-Za-z_][A-Za-z0-9_]*)"),
+        )
+        defs: list[SymbolLocation] = []
+        seen_names: set[tuple[str, int]] = set()
+        for pattern in patterns:
+            for match in pattern.finditer(text):
+                name = match.group(1)
+                line = text.count("\n", 0, match.start()) + 1
+                key = (name, line)
+                if key in seen_names:
+                    continue
+                seen_names.add(key)
+                loc = SymbolLocation(name=name, kind="definition", file=rel_path, line=line)
+                defs.append(loc)
+                self._def_index.setdefault(name, []).append(loc)
+        self._definitions_by_file[rel_path] = defs
+
+        refs: list[SymbolLocation] = []
+        for match in re.finditer(r"\b[A-Za-z_][A-Za-z0-9_]*\b", text):
+            name = match.group(0)
+            line = text.count("\n", 0, match.start()) + 1
+            loc = SymbolLocation(name=name, kind="reference", file=rel_path, line=line)
+            refs.append(loc)
+            self._ref_index.setdefault(name, []).append(loc)
+        self._references_by_file[rel_path] = refs
 
     def _parse_python(self, rel_path: str, source: bytes) -> None:
         tree = _PY_PARSER.parse(source)
@@ -135,14 +168,18 @@ class CodeIndex:
         self._references_by_file[rel_path] = refs
 
     def index_workspace(self) -> int:
-        """Scan workspace and incrementally index all Python files."""
+        """Scan workspace and incrementally index supported source files."""
         updated = 0
-        for py_file in sorted(self.workspace_root.rglob("*.py")):
-            if self._is_ignored(py_file):
-                continue
-            rel = str(py_file.relative_to(self.workspace_root)).replace("\\", "/")
-            if self.update_file(rel):
-                updated += 1
+        patterns = ["*.py", *[f"*{suffix}" for suffix in sorted(GENERIC_LANGUAGE_SUFFIXES)]]
+        seen: set[Path] = set()
+        for pattern in patterns:
+            for source_file in sorted(self.workspace_root.rglob(pattern)):
+                if source_file in seen or self._is_ignored(source_file):
+                    continue
+                seen.add(source_file)
+                rel = str(source_file.relative_to(self.workspace_root)).replace("\\", "/")
+                if self.update_file(rel):
+                    updated += 1
         return updated
 
     def find_definition(self, symbol: str) -> list[SymbolLocation]:

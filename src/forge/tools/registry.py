@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional, Type
 from pydantic import BaseModel, ValidationError
 from forge.policy.permissions import Decision, PermissionEngine
+from forge.policy.hooks import HookEvent, HookRunner
 from .base import ToolResult
 
 
@@ -26,8 +27,13 @@ class ToolCallRequest:
 class ToolRegistry:
     """Typed tool registry with JSON-Schema export, policy enforcement, parallel dispatch, and cancellation."""
 
-    def __init__(self, policy_engine: PermissionEngine) -> None:
+    def __init__(
+        self,
+        policy_engine: PermissionEngine,
+        hook_runner: Optional[HookRunner] = None,
+    ) -> None:
         self.policy_engine = policy_engine
+        self.hook_runner = hook_runner
         self._tools: dict[str, RegisteredTool] = {}
 
     def register(
@@ -111,7 +117,34 @@ class ToolRegistry:
                     next_action="Ask the user how they would like to proceed.",
                 )
 
-        return tool.handler(parsed_input)
+        hook_payload = {
+            "tool": tool.name,
+            "target": target,
+            "arguments": parsed_input.model_dump(),
+        }
+        if self.hook_runner is not None:
+            pre = self.hook_runner.trigger(HookEvent.PRE_TOOL_USE, hook_payload)
+            if pre.blocked:
+                return ToolResult(
+                    ok=False,
+                    error_code="HOOK_BLOCKED",
+                    error_message=pre.feedback or "PreToolUse hook blocked the action.",
+                    next_action="Review the hook policy and choose a permitted alternative.",
+                )
+
+        result = tool.handler(parsed_input)
+
+        if self.hook_runner is not None:
+            post_payload = {**hook_payload, "result": result.model_dump()}
+            post = self.hook_runner.trigger(HookEvent.POST_TOOL_USE, post_payload)
+            if post.blocked:
+                return ToolResult(
+                    ok=False,
+                    error_code="HOOK_BLOCKED",
+                    error_message=post.feedback or "PostToolUse hook blocked the action.",
+                    next_action="Review the hook policy and inspect the tool result.",
+                )
+        return result
 
     def execute_parallel(
         self,

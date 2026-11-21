@@ -1,54 +1,61 @@
-# Forge Crew
+# FORGE
 
-Welcome to the Forge Crew project, powered by [crewAI](https://crewai.com). This template is designed to help you set up a multi-agent AI system with ease, leveraging the powerful and flexible framework provided by crewAI. Our goal is to enable your agents to collaborate effectively on complex tasks, maximizing their collective intelligence and capabilities.
+FORGE is an autonomous, security-hardened software engineering agent platform. It uses a purpose-built 8-layer architecture with policy-gated tools, provider routing, context management, code memory, isolated workspaces, checkpoints, and replayable telemetry.
+
+## Architecture
+
+1. **CLI & Interaction:** `forge -p`, stream JSON, resume, slash commands, and skills.
+2. **Orchestrator:** Agent loop, plan mode, subagents, model routing, budgets, and verification.
+3. **Tools & MCP:** Pydantic tool schemas, parallel dispatch, file/Bash/search tools, and MCP.
+4. **Policy & Security:** Permission scopes, Shell-AST analysis, hooks, and secret redaction.
+5. **Context:** Token counting, compaction, output artifacts, and cache-friendly prompts.
+6. **Memory & Index:** Hierarchical `FORGE.md` memory and Python symbol indexing.
+7. **Sandbox:** Git worktrees, branch commits, merge locking, and conflict detection.
+8. **State & Telemetry:** Atomic checkpoints, rewind/resume, OTel spans, and hash-chained JSONL transcripts.
 
 ## Installation
 
-Ensure you have Python >=3.10 <3.14 installed on your system. This project uses [UV](https://docs.astral.sh/uv/) for dependency management and package handling, offering a seamless setup and execution experience.
-
-First, if you haven't already, install uv:
+Requirements: Python 3.10–3.13 and `uv`.
 
 ```bash
-pip install uv
+uv sync
 ```
 
-Next, navigate to your project directory and install the dependencies:
-
-(Optional) Lock the dependencies and install them by using the CLI command:
-```bash
-crewai install
-```
-### Customizing
-
-**Add your `OPENAI_API_KEY` into the `.env` file**
-
-- Modify `src/forge/config/agents.yaml` to define your agents
-- Modify `src/forge/config/tasks.yaml` to define your tasks
-- Modify `src/forge/crew.py` to add your own logic, tools and specific args
-- Modify `src/forge/main.py` to add custom inputs for your agents and tasks
-
-## Running the Project
-
-To kickstart your crew of AI agents and begin task execution, run this from the root folder of your project:
+Configure one or more providers using environment variables:
 
 ```bash
-$ crewai run
+OPENAI_API_KEY=...
+GEMINI_API_KEY=...
 ```
 
-This command initializes the forge Crew, assembling the agents and assigning them tasks as defined in your configuration.
+Use `.env.example` as a placeholder-only template. Never commit real credentials.
 
-This example, unmodified, will run the create a `report.md` file with the output of a research on LLMs in the root folder.
+## CLI Usage
 
-## Understanding Your Crew
+Run a prompt in headless mode:
 
-The forge Crew is composed of multiple AI agents, each with unique roles, goals, and tools. These agents collaborate on a series of tasks, defined in `config/tasks.yaml`, leveraging their collective skills to achieve complex objectives. The `config/agents.yaml` file outlines the capabilities and configurations of each agent in your crew.
+```bash
+uv run forge -p "Fix the failing tests" --output-format stream-json
+```
 
-## Support
+Resume a checkpoint:
 
-For support, questions, or feedback regarding the Forge Crew or crewAI.
-- Visit our [documentation](https://docs.crewai.com)
-- Reach out to us through our [GitHub repository](https://github.com/joaomdmoura/crewai)
-- [Join our Discord](https://discord.com/invite/X4JWnZnxPb)
-- [Chat with our docs](https://chatg.pt/DWjSBZn)
+```bash
+uv run forge -p "Continue the implementation" --resume <session-id>
+```
 
-Let's create wonders together with the power and simplicity of crewAI.
+Use the offline adapter only for explicit testing or development:
+
+```bash
+uv run forge -p "Test FORGE" --dry-run
+```
+
+## Tests
+
+Run the complete offline test suite:
+
+```bash
+uv run pytest --cov=src/forge --cov-report=term-missing
+```
+
+The suite does not require live LLM providers or network access.

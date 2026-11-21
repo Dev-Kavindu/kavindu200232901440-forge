@@ -116,3 +116,17 @@ def test_plan_mode_approve_and_reject(tmp_path: Path):
     assert app.action == PlanAction.APPROVE
     assert policy.mode == PermissionMode.ACCEPT_EDITS
     assert len(todo_tools.get_todos()) == 2
+
+
+def test_agentic_loop_normalizes_model_exception():
+    registry = ToolRegistry(PermissionEngine(mode=PermissionMode.ASK))
+
+    def broken_model(messages, schemas):
+        raise RuntimeError("provider unavailable")
+
+    loop = AgenticLoop(model_fn=broken_model, registry=registry)
+    result = loop.run("Run provider")
+
+    assert result.status == "runtime_error"
+    assert result.stop_reason == "RUNTIME_ERROR"
+    assert "provider unavailable" in result.final_message

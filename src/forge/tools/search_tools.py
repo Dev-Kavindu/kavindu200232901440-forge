@@ -1,6 +1,11 @@
 import re
 import shutil
 import subprocess
+import json
+import threading
+import tempfile
+import os
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
@@ -26,6 +31,10 @@ class TodoItem(BaseModel):
     id: str = Field(..., description="Unique identifier for the todo item.")
     content: str = Field(..., description="Description of the task.")
     status: Literal["pending", "in_progress", "completed"] = Field("pending")
+    dependencies: list[str] = Field(default_factory=list)
+    assignee: Optional[str] = None
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 
 class TodoWriteInput(BaseModel):
@@ -35,9 +44,38 @@ class TodoWriteInput(BaseModel):
 class SearchAndTodoToolSet:
     """Glob, ripgrep-backed Grep, and TodoWrite tools (FR-02)."""
 
-    def __init__(self, workspace_root: Path) -> None:
+    def __init__(self, workspace_root: Path, todo_store_path: Optional[Path] = None) -> None:
         self.workspace_root = workspace_root.resolve()
         self._todos: list[TodoItem] = []
+        self.todo_store_path = (
+            todo_store_path.resolve() if todo_store_path is not None
+            else (self.workspace_root / ".forge" / "todos.json")
+        )
+        self._todo_lock = threading.Lock()
+        self._load_todos()
+
+    def _load_todos(self) -> None:
+        if not self.todo_store_path.is_file():
+            return
+        try:
+            payload = json.loads(self.todo_store_path.read_text(encoding="utf-8"))
+            self._todos = [TodoItem.model_validate(item) for item in payload]
+        except (json.JSONDecodeError, OSError, ValueError):
+            self._todos = []
+
+    def _atomic_write_todos(self) -> None:
+        self.todo_store_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=self.todo_store_path.parent, prefix=".forge_todos_", text=True)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump([todo.model_dump() for todo in self._todos], handle, ensure_ascii=False, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self.todo_store_path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
 
     def _resolve_dir(self, raw_path: Optional[str]) -> Path:
         if not raw_path:
@@ -151,11 +189,26 @@ class SearchAndTodoToolSet:
         )
 
     def todo_write(self, params: TodoWriteInput) -> ToolResult:
-        self._todos = list(params.todos)
-        return ToolResult(
-            ok=True,
-            output={"count": len(self._todos), "todos": [t.model_dump() for t in self._todos]},
-        )
+        with self._todo_lock:
+            now = datetime.now(timezone.utc).isoformat()
+            updated: list[TodoItem] = []
+            existing_by_id = {todo.id: todo for todo in self._todos}
+            for todo in params.todos:
+                previous = existing_by_id.get(todo.id)
+                if previous is not None:
+                    todo.created_at = previous.created_at
+                    if todo.status != previous.status or todo.content != previous.content:
+                        todo.updated_at = now
+                    else:
+                        todo.updated_at = previous.updated_at
+                updated.append(todo)
+            self._todos = updated
+            self._atomic_write_todos()
+            return ToolResult(
+                ok=True,
+                output={"count": len(self._todos), "todos": [t.model_dump() for t in self._todos]},
+            )
 
     def get_todos(self) -> list[TodoItem]:
-        return list(self._todos)
+        with self._todo_lock:
+            return list(self._todos)

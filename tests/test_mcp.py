@@ -1,4 +1,9 @@
 import sys
+import pytest
+import io
+import urllib.error
+import urllib.request
+from unittest.mock import patch
 from pathlib import Path
 from forge.mcp.mcp_bridge import MCPClient, MCPServer
 from forge.policy.permissions import PermissionEngine, PermissionMode, PermissionRuleSet
@@ -104,3 +109,89 @@ def test_mcp_client_stdio_transport_roundtrip():
         assert res.output[0]["text"] == "pong"
     finally:
         client.close()
+
+
+def test_mcp_server_rejects_invalid_requests():
+    server = MCPServer(ToolRegistry(PermissionEngine(mode=PermissionMode.ASK)))
+    invalid = server.handle_request({"id": 1, "method": "initialize"})
+    assert invalid["error"]["code"] == -32600
+    missing_id = server.handle_request({"jsonrpc": "2.0", "method": "initialize"})
+    assert missing_id["error"]["code"] == -32600
+
+
+def test_mcp_http_client_rejects_malformed_and_mismatched_responses():
+    malformed = MCPClient(
+        server_name="bad",
+        transport="http",
+        url="http://localhost/mcp",
+        http_sender=lambda url, payload: {"jsonrpc": "1.0", "id": payload["id"], "result": {}},
+    )
+    malformed.connect = malformed.connect
+    with pytest.raises(RuntimeError, match="JSON-RPC"):
+        malformed.connect()
+
+    mismatched = MCPClient(
+        server_name="bad",
+        transport="http",
+        url="http://localhost/mcp",
+        http_sender=lambda url, payload: {"jsonrpc": "2.0", "id": payload["id"] + 99, "result": {}},
+    )
+    with pytest.raises(RuntimeError, match="id mismatch"):
+        mismatched.connect()
+
+
+def test_mcp_http_transport_timeout_and_http_error_are_structured():
+    timeout_client = MCPClient(
+        server_name="timeout",
+        transport="http",
+        url="http://localhost/mcp",
+        http_sender=lambda url, payload: (_ for _ in ()).throw(TimeoutError("slow")),
+    )
+    result = timeout_client.call_tool("Read", {})
+    assert result.ok is False
+    assert result.error_code == "MCP_ERROR"
+
+    client = MCPClient(server_name="http", transport="http", url="http://localhost/mcp")
+    error = urllib.error.HTTPError(
+        url="http://localhost/mcp",
+        code=503,
+        msg="unavailable",
+        hdrs=None,
+        fp=io.BytesIO(b'{"error":"unavailable"}'),
+    )
+    with patch.object(urllib.request, "urlopen", side_effect=error):
+        with pytest.raises(RuntimeError, match="MCP HTTP 503"):
+            client._default_http_post("http://localhost/mcp", {"jsonrpc": "2.0", "id": 1})
+
+
+def test_mcp_bearer_header_and_close():
+    client = MCPClient(
+        server_name="auth",
+        transport="http",
+        url="http://localhost/mcp",
+        bearer_token="offline-token",
+    )
+
+    captured = {}
+
+    class Response:
+        status = 200
+        def __enter__(self):
+            return self
+        def __exit__(self, exc_type, exc, tb):
+            return False
+        def read(self):
+            return b'{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}'
+
+    def sender(request, timeout):
+        captured["authorization"] = request.headers.get("Authorization")
+        return Response()
+
+    with patch.object(urllib.request, "urlopen", side_effect=sender):
+        payload = client._default_http_post(
+            "http://localhost/mcp",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+    assert payload["result"]["tools"] == []
+    assert captured["authorization"] == "Bearer offline-token"
+    client.close()

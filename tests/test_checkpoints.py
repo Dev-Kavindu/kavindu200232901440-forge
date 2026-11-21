@@ -1,4 +1,5 @@
 from pathlib import Path
+import pytest
 from forge.state.checkpoints import CheckpointManager
 
 
@@ -55,3 +56,16 @@ def test_crash_safe_resume_after_simulated_kill(tmp_path: Path):
     assert state.messages == msgs
     assert "main.py" in state.tracked_files
     assert (workspace / "main.py").read_text(encoding="utf-8") == "print('ok')\n"
+
+
+def test_checkpoint_rejects_path_outside_workspace(tmp_path: Path):
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    manager = CheckpointManager(workspace, session_id="unsafe")
+
+    with pytest.raises(PermissionError, match="outside workspace"):
+        manager.save_checkpoint(
+            turn=1,
+            messages=[{"role": "user", "content": "unsafe"}],
+            touched_files=["../outside.py"],
+        )

@@ -4,7 +4,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
-from .shell_ast import extract_shell_commands
+from .shell_ast import detect_shell, extract_shell_commands
 
 READ_ONLY_TOOLS = {"Read", "Glob", "Grep", "WebFetch", "TodoWrite"}
 EDIT_TOOLS = {"Write", "Edit", "MultiEdit"}
@@ -146,7 +146,7 @@ class PermissionEngine:
         if tool_name != "Bash":
             return self._evaluate_single(tool_name, target)
 
-        parsed_commands = extract_shell_commands(target)
+        parsed_commands = extract_shell_commands(target, detect_shell())
         if not parsed_commands:
             return PolicyDecision(
                 decision=Decision.DENY,

@@ -91,6 +91,19 @@ def detect_project_commands(workspace_root: Path) -> list[VerificationCommand]:
         commands.append(VerificationCommand(stage="lint", command="go vet ./..."))
         commands.append(VerificationCommand(stage="test", command="go test ./..."))
 
+    if (root / "pom.xml").is_file():
+        commands.append(VerificationCommand(stage="build", command="mvn test -DskipTests"))
+        commands.append(VerificationCommand(stage="test", command="mvn test"))
+    if (root / "build.gradle").is_file() or (root / "build.gradle.kts").is_file():
+        commands.append(VerificationCommand(stage="build", command="gradle build"))
+        commands.append(VerificationCommand(stage="test", command="gradle test"))
+    if (root / "Cargo.toml").is_file():
+        commands.append(VerificationCommand(stage="build", command="cargo build"))
+        commands.append(VerificationCommand(stage="test", command="cargo test"))
+    if any(root.glob("*.sln")) or any(root.glob("*.csproj")):
+        commands.append(VerificationCommand(stage="build", command="dotnet build"))
+        commands.append(VerificationCommand(stage="test", command="dotnet test"))
+
     return commands
 
 

@@ -71,7 +71,13 @@ class CheckpointManager:
     ) -> None:
         """Snapshot all tracked + newly touched files and persist session state atomically."""
         for rel in touched_files:
-            self._tracked_files.add(rel.replace("\\", "/"))
+            normalized = rel.replace("\\", "/")
+            abs_path = (self.workspace_root / normalized).resolve()
+            try:
+                abs_path.relative_to(self.workspace_root)
+            except ValueError:
+                raise PermissionError(f"Checkpoint path is outside workspace: {rel}")
+            self._tracked_files.add(normalized)
 
         file_manifest: dict[str, Optional[str]] = {}
         for rel in sorted(self._tracked_files):
@@ -109,6 +115,10 @@ class CheckpointManager:
         all_known_files = self._tracked_files.union(target_files.keys())
         for rel in all_known_files:
             abs_path = (self.workspace_root / rel).resolve()
+            try:
+                abs_path.relative_to(self.workspace_root)
+            except ValueError:
+                raise PermissionError(f"Checkpoint path is outside workspace: {rel}")
             digest = target_files.get(rel)
             if digest is None:
                 if abs_path.exists():

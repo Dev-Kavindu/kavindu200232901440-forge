@@ -1,0 +1,310 @@
+import os
+import threading
+import io
+import json
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from forge.orchestrator.loop import ModelTurnResponse
+from forge.orchestrator.model_router import CostMeter, ProviderConfig
+from forge.policy.hooks import HookEvent, HookRunner
+from forge.policy.permissions import PermissionEngine, PermissionMode, PermissionRuleSet
+from forge.policy.redactor import SecretRedactor
+from forge.runtime import ForgeRuntime
+from forge.state.checkpoints import CheckpointManager
+from forge.tools.registry import ToolCallRequest, ToolRegistry
+from forge.orchestrator.providers import GeminiProviderAdapter, OpenAIProviderAdapter
+from forge.policy.shell_ast import extract_shell_commands
+
+
+def _mock_provider() -> ProviderConfig:
+    def adapter(messages, schemas):
+        return ModelTurnResponse(content="offline integration response", input_tokens=10, output_tokens=5)
+
+    return ProviderConfig(name="mock", model="offline", adapter=adapter)
+
+
+def test_full_runtime_composition_with_mocked_provider(tmp_path: Path):
+    runtime = ForgeRuntime(
+        workspace_root=tmp_path,
+        providers={"mock": _mock_provider()},
+        role_routes={"default": ["mock"]},
+        dry_run=False,
+    )
+
+    assert runtime.registry is not None
+    assert runtime.permissions is not None
+    assert runtime.bash is not None
+    assert runtime.context is not None
+    assert runtime.memory is not None
+    assert runtime.checkpoints is not None
+    assert runtime.telemetry is not None
+
+    loop = runtime.create_loop()
+    result = loop.run("Test runtime")
+    assert result.status == "completed"
+    assert "offline integration response" in result.final_message
+
+
+def test_workspace_traversal_and_symlink_escape_are_blocked(tmp_path: Path, monkeypatch):
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.txt"
+    outside.write_text("outside", encoding="utf-8")
+    runtime = ForgeRuntime(
+        workspace_root=tmp_path,
+        providers={"mock": _mock_provider()},
+        dry_run=False,
+    )
+
+    traversal = runtime.file_tools.read(__import__("forge.tools.file_tools", fromlist=["ReadInput"]).ReadInput(path="../" + outside.name))
+    assert traversal.ok is False
+    assert traversal.error_code == "PATH_OUTSIDE_WORKSPACE"
+
+    link = tmp_path / "outside-link.txt"
+    original_resolve = Path.resolve
+
+    def resolve_as_symlink(path_obj, strict=False):
+        if path_obj == link:
+            return outside.resolve(strict=False)
+        return original_resolve(path_obj, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve_as_symlink)
+    try:
+        symlink_read = runtime.file_tools.read(
+            __import__("forge.tools.file_tools", fromlist=["ReadInput"]).ReadInput(path="outside-link.txt")
+        )
+        assert symlink_read.ok is False
+        assert symlink_read.error_code == "PATH_OUTSIDE_WORKSPACE"
+    finally:
+        monkeypatch.undo()
+    outside.unlink()
+
+
+def test_nested_secret_redaction():
+    redactor = SecretRedactor(extra_secrets=["custom-private-value"])
+    payload = {
+        "tool_calls": [
+            {
+                "arguments": {
+                    "password": "custom-private-value",
+                    "url": "postgresql://user:pass@example.com/app",
+                }
+            }
+        ],
+        "pem": "-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----",
+    }
+    cleaned = redactor.redact_value(payload)
+    encoded = repr(cleaned)
+    assert "custom-private-value" not in encoded
+    assert "postgresql://" not in encoded
+    assert "PRIVATE KEY" not in encoded
+
+
+def test_resume_restores_messages_and_tracked_files(tmp_path: Path):
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    target = workspace / "app.py"
+    target.write_text("value = 1\n", encoding="utf-8")
+    manager = CheckpointManager(workspace, session_id="resume-123")
+    messages = [{"role": "user", "content": "Restore this"}]
+    manager.save_checkpoint(turn=4, messages=messages, touched_files=["app.py"])
+
+    runtime = ForgeRuntime(
+        workspace_root=workspace,
+        providers={"mock": _mock_provider()},
+        dry_run=False,
+    )
+    resumed_manager, state = runtime.resume("resume-123")
+    assert resumed_manager.session_id == "resume-123"
+    assert state.current_turn == 4
+    assert state.messages == messages
+    assert state.tracked_files == ["app.py"]
+
+
+def test_ask_approval_callback_is_respected(tmp_path: Path):
+    approved: list[tuple[str, str, str]] = []
+    registry = ToolRegistry(PermissionEngine(mode=PermissionMode.ASK))
+
+    def handler(params):
+        from forge.tools.base import ToolResult
+        return ToolResult(ok=True, output="allowed")
+
+    from forge.tools.file_tools import ReadInput
+
+    registry.register("Read", "read", ReadInput, handler, lambda p: p.path)
+    result = registry.execute_one(
+        ToolCallRequest(call_id="1", tool_name="Read", arguments={"path": "missing.txt"}),
+        approval_callback=lambda tool, target, reason: approved.append((tool, target, reason)) or True,
+    )
+    assert result.ok is True
+    assert approved == []
+
+    bash_registry = ToolRegistry(
+        PermissionEngine(mode=PermissionMode.ASK),
+    )
+    from forge.tools.bash_tool import BashInput
+    bash_registry.register("Bash", "run", BashInput, handler, lambda p: p.command)
+    bash_result = bash_registry.execute_one(
+        ToolCallRequest(call_id="2", tool_name="Bash", arguments={"command": "echo ok"}),
+        approval_callback=lambda tool, target, reason: approved.append((tool, target, reason)) or True,
+    )
+    assert bash_result.ok is True
+    assert approved[-1][0] == "Bash"
+
+
+def test_thread_safe_cost_meter_reservations():
+    meter = CostMeter(hard_cap_usd=0.05)
+    successes = []
+    failures = []
+
+    def reserve():
+        try:
+            reservation = meter.reserve(0.01)
+            meter.commit_reservation(reservation, "mock", 100, 100, 0.01)
+            successes.append(reservation)
+        except Exception as error:
+            failures.append(error)
+
+    threads = [threading.Thread(target=reserve) for _ in range(10)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(successes) == 5
+    assert len(failures) == 5
+    assert meter.total_cost_usd <= 0.05
+
+
+def test_hook_runner_blocking_inside_registry(tmp_path: Path):
+    import sys
+
+    runner = HookRunner()
+    command = f'"{sys.executable}" -c "import sys; sys.stderr.write(\'blocked\'); sys.exit(2)"'
+    runner.register(HookEvent.PRE_TOOL_USE, command)
+
+    registry = ToolRegistry(PermissionEngine(mode=PermissionMode.ACCEPT_EDITS), hook_runner=runner)
+    from forge.tools.file_tools import FileToolSet, ReadInput
+
+    tools = FileToolSet(tmp_path)
+    (tmp_path / "sample.txt").write_text("hello", encoding="utf-8")
+    registry.register("Read", "read", ReadInput, tools.read, lambda p: p.path)
+
+    result = registry.execute_one(
+        ToolCallRequest(call_id="hook", tool_name="Read", arguments={"path": "sample.txt"})
+    )
+    assert result.ok is False
+    assert result.error_code == "HOOK_BLOCKED"
+
+
+class _MockHTTPResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def read(self):
+        return json.dumps(self.payload).encode("utf-8")
+
+
+def test_openai_provider_adapter_offline_contract():
+    payload = {
+        "choices": [{"message": {"content": "hello", "tool_calls": [{"id": "call-1", "function": {"name": "Read", "arguments": "{\"path\":\"a.txt\"}"}}]}}],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 4},
+    }
+    with patch.object(urllib.request, "urlopen", return_value=_MockHTTPResponse(payload)):
+        response = OpenAIProviderAdapter(api_key="offline-placeholder", model="test-model")( 
+            [{"role": "user", "content": "read"}],
+            [{"name": "Read", "description": "read", "parameters": {"type": "object"}}],
+        )
+    assert response.content == "hello"
+    assert response.tool_calls[0].tool_name == "Read"
+    assert response.input_tokens == 12
+
+
+def test_gemini_provider_adapter_offline_contract():
+    payload = {
+        "candidates": [{"content": {"parts": [{"text": "gemini output"}, {"functionCall": {"name": "Glob", "args": {"pattern": "*.py"}}}]}}],
+        "usageMetadata": {"promptTokenCount": 8, "candidatesTokenCount": 3},
+    }
+    with patch.object(urllib.request, "urlopen", return_value=_MockHTTPResponse(payload)):
+        response = GeminiProviderAdapter(api_key="offline-placeholder", model="test-model")( 
+            [{"role": "system", "content": "system"}, {"role": "user", "content": "glob"}],
+            [{"name": "Glob", "description": "glob", "parameters": {"type": "object"}}],
+        )
+    assert response.content == "gemini output"
+    assert response.tool_calls[0].tool_name == "Glob"
+    assert response.output_tokens == 3
+
+
+def test_provider_adapters_raise_structured_http_errors():
+    http_error = urllib.error.HTTPError(
+        url="https://example.invalid",
+        code=429,
+        msg="limited",
+        hdrs={"Retry-After": "2"},
+        fp=io.BytesIO(b'{"error":"limited"}'),
+    )
+    adapter = OpenAIProviderAdapter(api_key="offline-placeholder")
+    with patch.object(urllib.request, "urlopen", side_effect=http_error):
+        with pytest.raises(Exception) as exc_info:
+            adapter([{"role": "user", "content": "hello"}], [])
+    assert getattr(exc_info.value, "status_code", 0) == 429
+    assert getattr(exc_info.value, "retry_after", None) == 2.0
+
+
+def test_runtime_builds_providers_from_environment(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-placeholder")
+    monkeypatch.setenv("OPENAI_MODEL", "test-openai")
+    monkeypatch.setenv("GEMINI_API_KEY", "offline-placeholder")
+    monkeypatch.setenv("GEMINI_MODEL", "test-gemini")
+    runtime = ForgeRuntime(workspace_root=tmp_path)
+    assert "openai" in runtime.model_router.providers
+    assert "gemini" in runtime.model_router.providers
+
+
+def test_windows_shell_ast_fallback_extracts_chained_commands():
+    commands = extract_shell_commands(
+        'echo ok && git push --force; echo $(rm -rf C:\\temp)',
+        shell_name="powershell.exe",
+    )
+    executables = {command.executable for command in commands}
+    assert "echo" in executables
+    assert "git" in executables
+    assert "rm" in executables
+
+
+def test_runtime_run_saves_checkpoint_and_records_result(tmp_path: Path):
+    runtime = ForgeRuntime(
+        workspace_root=tmp_path,
+        providers={"mock": _mock_provider()},
+        dry_run=False,
+    )
+    result = runtime.run("Run and persist")
+    assert result.status == "completed"
+    assert runtime.checkpoints.session_file.is_file()
+
+
+def test_provider_transport_errors_are_structured():
+    openai = OpenAIProviderAdapter(api_key="offline-placeholder")
+    gemini = GeminiProviderAdapter(api_key="offline-placeholder")
+
+    with patch.object(
+        urllib.request,
+        "urlopen",
+        side_effect=urllib.error.URLError("offline"),
+    ):
+        with pytest.raises(Exception) as openai_error:
+            openai([{"role": "user", "content": "hello"}], [])
+        with pytest.raises(Exception) as gemini_error:
+            gemini([{"role": "user", "content": "hello"}], [])
+
+    assert getattr(openai_error.value, "status_code", 0) == 503
+    assert getattr(gemini_error.value, "status_code", 0) == 503

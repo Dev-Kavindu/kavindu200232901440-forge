@@ -6,6 +6,7 @@ import yaml
 from pydantic import BaseModel, Field
 from forge.orchestrator.loop import AgenticLoop, LoopLimits, ModelCallable
 from forge.tools.registry import ToolRegistry
+from forge.sandbox.worktrees import GitWorktreeManager
 
 
 class SubagentSpec(BaseModel):
@@ -162,11 +163,13 @@ class SubagentScheduler:
         model_factory: Callable[[str], ModelCallable],
         registry_factory: Callable[[SubagentSpec], ToolRegistry],
         max_concurrency: int = 4,
+        worktree_manager: Optional[GitWorktreeManager] = None,
     ) -> None:
         self.specs = specs
         self.model_factory = model_factory
         self.registry_factory = registry_factory
         self.max_concurrency = max_concurrency
+        self.worktree_manager = worktree_manager
 
     def run_one(self, task: SubagentTask, limits: Optional[LoopLimits] = None) -> SubagentResult:
         if task.agent_name not in self.specs:
@@ -185,7 +188,19 @@ class SubagentScheduler:
 
         # Fresh AgenticLoop guarantees a completely isolated context window
         loop = AgenticLoop(model_fn=model_fn, registry=registry, limits=limits)
-        result = loop.run(user_goal=task.goal, system_prompt=spec.prompt)
+        worktree_info = None
+        if spec.name == "implementer" and self.worktree_manager is not None:
+            worktree_info = self.worktree_manager.create_worktree(task.agent_name)
+            if loop.bash_tool is not None:
+                loop.bash_tool.cwd = worktree_info.path
+        try:
+            result = loop.run(user_goal=task.goal, system_prompt=spec.prompt)
+            if worktree_info is not None:
+                if self.worktree_manager.commit_worktree(worktree_info, f"Implementer subagent: {task.goal[:80]}"):
+                    self.worktree_manager.merge_worktree(worktree_info)
+        finally:
+            if worktree_info is not None:
+                self.worktree_manager.cleanup_worktree(worktree_info)
 
         # Return only the final summary to the parent orchestrator
         return SubagentResult(

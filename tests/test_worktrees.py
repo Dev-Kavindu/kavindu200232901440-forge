@@ -1,6 +1,8 @@
 import subprocess
+import threading
+import time
 from pathlib import Path
-from forge.sandbox.worktrees import GitWorktreeManager
+from forge.sandbox.worktrees import GitWorktreeManager, WorktreeInfo
 
 
 def _init_temp_repo(repo_dir: Path) -> None:
@@ -66,3 +68,39 @@ def test_parallel_worktrees_detect_merge_conflict(tmp_path: Path):
 
     manager.cleanup_worktree(wt1)
     manager.cleanup_worktree(wt2)
+
+
+def test_merge_operations_are_serialized(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_temp_repo(repo)
+    manager = GitWorktreeManager(repo)
+    active = {"count": 0, "maximum": 0}
+    original_git = manager._git
+
+    def serialized_git(args, cwd=None):
+        if args and args[0] == "merge":
+            active["count"] += 1
+            active["maximum"] = max(active["maximum"], active["count"])
+            time.sleep(0.02)
+            active["count"] -= 1
+            class Result:
+                returncode = 0
+                stdout = ""
+                stderr = ""
+            return Result()
+        return original_git(args, cwd)
+
+    manager._git = serialized_git
+    info1 = WorktreeInfo("one", "forge/one", tmp_path / "one")
+    info2 = WorktreeInfo("two", "forge/two", tmp_path / "two")
+    threads = [
+        threading.Thread(target=lambda i=info1: manager.merge_worktree(i)),
+        threading.Thread(target=lambda i=info2: manager.merge_worktree(i)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert active["maximum"] == 1

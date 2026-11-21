@@ -1,12 +1,13 @@
 [project]
 name = "forge"
 version = "0.1.0"
-description = "forge using crewAI"
+description = "FORGE autonomous 8-layer software engineering agent platform"
 authors = [{ name = "Your Name", email = "you@example.com" }]
 requires-python = ">=3.10,<3.14"
 dependencies = [
-    "crewai[google-genai,tools]>=1.15.44,<2.0.0",
     "e2b-code-interpreter>=2.10.5",
+    "pydantic>=2.6.0,<3",
+    "pyyaml>=6.0.0,<7",
     "tree-sitter>=0.26.1",
     "tree-sitter-bash>=0.25.1",
     "tree-sitter-python>=0.25.0",
@@ -14,19 +15,10 @@ dependencies = [
 
 [project.scripts]
 forge = "forge.main:run"
-run_crew = "forge.main:run"
-train = "forge.main:train"
-replay = "forge.main:replay"
-test = "forge.main:test"
-run_with_trigger = "forge.main:run_with_trigger"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
-
-[tool.crewai]
-type = "crew"
-project_id = "cea9f5c1-f23e-4fc1-be5f-2864104eb565"
 
 [dependency-groups]
 dev = [

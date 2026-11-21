@@ -1,6 +1,7 @@
 import os
 import re
 import subprocess
+import signal
 import threading
 import uuid
 from pathlib import Path
@@ -62,7 +63,36 @@ class PersistentBashTool:
             self.env[key] = val
             return ToolResult(ok=True, output={"cwd": str(self.cwd), "env_set": key, "exit_code": 0})
 
+        if os.name == "nt":
+            set_match = re.match(r"^set\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$", stripped, re.I)
+            if set_match:
+                key = set_match.group(1)
+                val = set_match.group(2).strip().strip("'\"")
+                self.env[key] = val
+                return ToolResult(ok=True, output={"cwd": str(self.cwd), "env_set": key, "exit_code": 0})
+
         return None
+
+    def _popen_kwargs(self) -> dict:
+        if os.name == "nt":
+            return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        return {"start_new_session": True}
+
+    def _terminate_process_tree(self, proc: subprocess.Popen) -> None:
+        if proc.poll() is not None:
+            return
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                proc.terminate()
 
     def run(self, params: BashInput) -> ToolResult:
         with self._lock:
@@ -82,6 +112,7 @@ class PersistentBashTool:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
+                    **self._popen_kwargs(),
                 )
                 self._jobs[job_id] = BackgroundJob(job_id=job_id, command=params.command, process=proc)
                 return ToolResult(
@@ -90,30 +121,34 @@ class PersistentBashTool:
                 )
 
             try:
-                proc = subprocess.run(
+                proc = subprocess.Popen(
                     params.command,
                     shell=True,
                     cwd=str(self.cwd),
                     env=self.env,
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=params.timeout,
+                    **self._popen_kwargs(),
                 )
+                stdout, stderr = proc.communicate(timeout=params.timeout)
                 return ToolResult(
                     ok=proc.returncode == 0,
                     output={
                         "cwd": str(self.cwd),
                         "exit_code": proc.returncode,
-                        "stdout": proc.stdout,
-                        "stderr": proc.stderr,
+                        "stdout": stdout,
+                        "stderr": stderr,
                     },
                     error_code=None if proc.returncode == 0 else "NON_ZERO_EXIT",
                     error_message=None if proc.returncode == 0 else f"Command exited with code {proc.returncode}.",
                     next_action=None if proc.returncode == 0 else "Inspect stderr/stdout and fix the command or code.",
                 )
             except subprocess.TimeoutExpired as e:
+                if "proc" in locals():
+                    self._terminate_process_tree(proc)
                 return ToolResult(
                     ok=False,
                     error_code="COMMAND_TIMEOUT",
@@ -126,5 +161,5 @@ class PersistentBashTool:
         with self._lock:
             for job in self._jobs.values():
                 if job.process.poll() is None:
-                    job.process.terminate()
+                    self._terminate_process_tree(job.process)
             self._jobs.clear()

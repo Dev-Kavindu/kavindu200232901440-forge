@@ -8,6 +8,8 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern]] = [
     ("AWS_ACCESS_KEY", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("BEARER_TOKEN", re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{16,}")),
     ("ENV_SECRET", re.compile(r"(?im)^([A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD)\s*=\s*)(.+)$")),
+    ("PRIVATE_KEY", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
+    ("DATABASE_URL", re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp(?:s)?|sqlserver)://[^\\s]+", re.IGNORECASE)),
 ]
 
 
@@ -28,16 +30,23 @@ class SecretRedactor:
         for label, pattern in SECRET_PATTERNS:
             if label in ("BEARER_TOKEN", "ENV_SECRET"):
                 redacted = pattern.sub(rf"\1[REDACTED:{label}]", redacted)
+            elif label in ("PRIVATE_KEY", "DATABASE_URL"):
+                redacted = pattern.sub(f"[REDACTED:{label}]", redacted)
             else:
                 redacted = pattern.sub(f"[REDACTED:{label}]", redacted)
 
         return redacted
 
     def redact_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        cleaned: list[dict[str, Any]] = []
-        for msg in messages:
-            copy = dict(msg)
-            if isinstance(copy.get("content"), str):
-                copy["content"] = self.redact_text(copy["content"])
-            cleaned.append(copy)
-        return cleaned
+        return [self.redact_value(message) for message in messages]
+
+    def redact_value(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return self.redact_text(value)
+        if isinstance(value, list):
+            return [self.redact_value(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(self.redact_value(item) for item in value)
+        if isinstance(value, dict):
+            return {key: self.redact_value(item) for key, item in value.items()}
+        return value

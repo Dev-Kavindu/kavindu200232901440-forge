@@ -45,16 +45,23 @@ class HookRunner:
         outputs: list[str] = []
 
         for cmd in commands:
-            proc = subprocess.run(
-                cmd,
-                input=stdin_json,
-                shell=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=self.timeout,
-            )
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    input=stdin_json,
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=self.timeout,
+                )
+            except subprocess.TimeoutExpired:
+                return HookResult(
+                    blocked=True,
+                    exit_code=1,
+                    feedback=f"{event.value} hook timed out after {self.timeout}s.",
+                )
             if proc.returncode == 2:
                 return HookResult(
                     blocked=True,

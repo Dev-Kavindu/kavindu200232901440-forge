@@ -17,7 +17,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 
 # Create data directory for SQLite persistence
-RUN mkdir -p /app/data
+RUN mkdir -p /app/data && addgroup --system forge && adduser --system --ingroup forge forge && chown -R forge:forge /app
+
+USER forge
 
 # Expose FastAPI default port
 EXPOSE 8000

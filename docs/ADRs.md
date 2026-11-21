@@ -4,7 +4,7 @@
 - **Status:** Accepted
 - **Context:** Early prototyping used CrewAI for multi-agent orchestration. However, FORGE requires deterministic parallel tool dispatch, fine-grained `Esc` cancellation, per-turn USD/token hard caps, Plan Mode read-only locking, and crash-safe state serialization.
 - **Decision:** Replace CrewAI with a purpose-built `AgenticLoop`, `SubagentScheduler`, and `ModelRouter` in `src/forge/orchestrator/`.
-- **Consequences:** Full control over execution lifecycle, zero hidden LLM calls, deterministic offline unit testing (55 tests, 90% coverage), and exact prompt-cache prefix control.
+- **Consequences:** Full control over execution lifecycle, zero hidden LLM calls, deterministic offline unit testing, and exact prompt-cache prefix control. Coverage and cache/index performance must be verified from measured test output rather than assumed.
 
 ## ADR-002: Shell-AST Command Analysis Instead of Regex Blacklists
 - **Status:** Accepted

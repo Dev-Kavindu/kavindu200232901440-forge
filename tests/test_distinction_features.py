@@ -81,3 +81,22 @@ def test_otel_nested_spans_and_jsonl_transcript_replay(tmp_path: Path):
     tool_calls = replayer.replay_tool_calls()
     assert len(tool_calls) == 1
     assert tool_calls[0]["tool"] == "Read"
+
+
+def test_transcript_hash_chain_detects_tampering(tmp_path: Path):
+    transcript_file = tmp_path / "tamper.jsonl"
+    recorder = TranscriptRecorder(transcript_file, session_id="tamper")
+    recorder.record("event", {"value": "one"})
+    recorder.record("event", {"value": "two"})
+
+    replayer = TranscriptReplayer.from_file(transcript_file)
+    assert replayer.verify_hash_chain() is True
+
+    lines = transcript_file.read_text(encoding="utf-8").splitlines()
+    entry = __import__("json").loads(lines[1])
+    entry["data"]["value"] = "modified"
+    lines[1] = __import__("json").dumps(entry, ensure_ascii=False)
+    transcript_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    tampered = TranscriptReplayer.from_file(transcript_file)
+    assert tampered.verify_hash_chain() is False

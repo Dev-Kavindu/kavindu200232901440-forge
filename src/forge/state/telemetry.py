@@ -1,6 +1,8 @@
 import json
 import time
 import uuid
+import hashlib
+import threading
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -31,20 +33,43 @@ class TranscriptRecorder:
         self.transcript_path = transcript_path.resolve()
         self.session_id = session_id
         self._seq = 0
+        self._previous_hash = "0" * 64
+        self._lock = threading.Lock()
         self.transcript_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.transcript_path.exists():
+            entries = [
+                json.loads(line)
+                for line in self.transcript_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            if entries:
+                self._seq = int(entries[-1].get("seq", 0))
+                self._previous_hash = str(entries[-1].get("entry_hash", "0" * 64))
 
     def record(self, event_type: str, data: dict[str, Any]) -> dict[str, Any]:
-        self._seq += 1
-        entry = {
-            "seq": self._seq,
-            "timestamp_ns": time.time_ns(),
-            "session_id": self.session_id,
-            "event_type": event_type,
-            "data": data,
-        }
-        with self.transcript_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        return entry
+        with self._lock:
+            self._seq += 1
+            entry = {
+                "seq": self._seq,
+                "timestamp_ns": time.time_ns(),
+                "session_id": self.session_id,
+                "event_type": event_type,
+                "data": data,
+                "previous_hash": self._previous_hash,
+            }
+            canonical = json.dumps(
+                entry,
+                sort_keys=True,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            entry_hash = hashlib.sha256(canonical).hexdigest()
+            entry["entry_hash"] = entry_hash
+            self._previous_hash = entry_hash
+            with self.transcript_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                f.flush()
+            return entry
 
 
 class TelemetryTracer:
@@ -115,3 +140,22 @@ class TranscriptReplayer:
         expected = list(range(1, len(self.events) + 1))
         actual = [e.get("seq") for e in self.events]
         return actual == expected
+
+    def verify_hash_chain(self) -> bool:
+        previous_hash = "0" * 64
+        for entry in self.events:
+            entry_hash = entry.get("entry_hash")
+            if not entry_hash or entry.get("previous_hash") != previous_hash:
+                return False
+            canonical_entry = dict(entry)
+            canonical_entry.pop("entry_hash", None)
+            canonical = json.dumps(
+                canonical_entry,
+                sort_keys=True,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            if hashlib.sha256(canonical).hexdigest() != entry_hash:
+                return False
+            previous_hash = entry_hash
+        return True

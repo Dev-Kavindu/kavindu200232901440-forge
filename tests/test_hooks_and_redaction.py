@@ -1,4 +1,6 @@
 import sys
+import subprocess
+from unittest.mock import patch
 from forge.policy.hooks import HookEvent, HookRunner
 from forge.policy.redactor import SecretRedactor
 
@@ -42,3 +44,17 @@ def test_secret_redactor_scrubs_keys_and_env_values():
     assert "supersecretpassword123" not in cleaned
     assert "my-custom-prod-secret-999" not in cleaned
     assert "[REDACTED:" in cleaned
+
+
+def test_hook_timeout_is_reported_as_blocked():
+    runner = HookRunner(timeout=0.01)
+    runner.register(HookEvent.PRE_TOOL_USE, "ignored")
+    with patch.object(
+        subprocess,
+        "run",
+        side_effect=subprocess.TimeoutExpired(cmd="ignored", timeout=0.01),
+    ):
+        result = runner.trigger(HookEvent.PRE_TOOL_USE, {"tool": "Bash"})
+    assert result.blocked is True
+    assert result.exit_code == 1
+    assert "timed out" in result.feedback
