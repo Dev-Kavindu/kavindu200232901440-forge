@@ -35,7 +35,31 @@ def build_cli_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow ASK policies to approve tool calls without interactive confirmation.",
     )
+    parser.add_argument("--setup", action="store_true", help="Run first-run provider setup.")
+    parser.add_argument("--login", action="store_true", help="Run provider API-key login/setup.")
+    parser.add_argument(
+        "--provider",
+        choices=["openai", "gemini"],
+        default=None,
+        help="Primary model provider: openai or gemini.",
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Model name override, for example gpt-6.2-sol or gemini-3.8-flash.",
+    )
     return parser
+
+
+def infer_provider_from_model(model: str) -> Optional[str]:
+    """Infer an OpenAI or Gemini provider from a model name."""
+    normalized = model.strip().lower()
+    if normalized.startswith(("gemini-", "gemini/")):
+        return "gemini"
+    if normalized.startswith("gpt-"):
+        return "openai"
+    return None
 
 
 def emit_event(stream: TextIO, event_type: str, data: dict[str, Any], output_format: str) -> None:

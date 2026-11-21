@@ -7,6 +7,34 @@ from forge.orchestrator.loop import ModelCallable, ModelTurnResponse
 from forge.policy.redactor import SecretRedactor
 
 
+GEMINI_FREE_TIER_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
+
+MODEL_PRICING_USD_PER_1M = {
+    "gemini-3.8-flash": (0.10, 0.40),
+    "gemini-3.6-flash": (0.10, 0.40),
+    "gemini-3.5-flash-lite": (0.05, 0.20),
+    "gemini-3.1-flash-lite": (0.05, 0.20),
+    "gemini-4-hydrogen": (1.25, 5.00),
+    "gemini-4-carbon": (2.50, 10.00),
+    "gemini-4-neon": (5.00, 20.00),
+    "gemini-4-argon": (7.50, 30.00),
+    "gemini-3.1-pro-preview": (1.25, 5.00),
+    "gemini-3-flash-preview": (0.10, 0.40),
+    "gpt-6.2-sol": (1.25, 5.00),
+    "gpt-6.2-astra": (5.00, 20.00),
+    "gpt-6.1-terra": (0.75, 3.00),
+    "gpt-6-luna": (0.10, 0.40),
+    "gpt-6.1-sol": (1.25, 5.00),
+    "gpt-6-sol": (1.25, 5.00),
+    "gpt-6-astra": (5.00, 20.00),
+}
+
+
 class ProviderError(Exception):
     """Raised by a provider adapter on HTTP 429 / 5xx or transient failures."""
 
@@ -101,6 +129,17 @@ class CostMeter:
                 lines.append(f"  - {prov}: ${cost:.4f}")
             return "\n".join(lines)
 
+    @staticmethod
+    def estimate_for_model(model: str, input_tokens: int, output_tokens: int) -> float:
+        input_price, output_price = MODEL_PRICING_USD_PER_1M.get(
+            model,
+            (0.15, 0.60),
+        )
+        return (
+            (input_tokens / 1_000_000) * input_price
+            + (output_tokens / 1_000_000) * output_price
+        )
+
 
 class ModelRouter:
     """Routes LLM calls across one or more providers with jittered backoff, failover, and cost caps (FR-15)."""
@@ -114,6 +153,11 @@ class ModelRouter:
         max_retries: int = 2,
         base_delay_sec: float = 0.05,
         sleep_fn: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.time,
+        free_tier_pacing: bool = True,
+        min_request_interval_sec: float = 4.0,
+        status_callback: Optional[Callable[[str], None]] = None,
+        random_fn: Callable[[float, float], float] = random.uniform,
     ) -> None:
         if not providers:
             raise ValueError("ModelRouter requires at least 1 configured provider.")
@@ -124,6 +168,112 @@ class ModelRouter:
         self.max_retries = max_retries
         self.base_delay_sec = base_delay_sec
         self.sleep_fn = sleep_fn
+        self.clock = clock
+        self.free_tier_pacing = free_tier_pacing
+        self.min_request_interval_sec = max(0.0, min_request_interval_sec)
+        self.status_callback = status_callback
+        self.random_fn = random_fn
+        self._balancer_lock = threading.Lock()
+        self._model_cooldowns: dict[str, float] = {}
+        self._model_cooldown_attempts: dict[str, int] = {}
+        self._model_last_request: dict[str, float] = {}
+
+    def _mark_gemini_cooldown(
+        self,
+        model: str,
+        retry_after: Optional[float] = None,
+        daily: bool = False,
+    ) -> float:
+        with self._balancer_lock:
+            attempt = self._model_cooldown_attempts.get(model, 0)
+            if retry_after is not None:
+                cooldown = min(3600.0, max(0.0, retry_after))
+            elif daily:
+                cooldown = 3600.0
+            else:
+                cooldown = min(60.0, 15.0 * (2**attempt))
+            self._model_cooldown_attempts[model] = attempt + 1
+            until = self.clock() + cooldown
+            existing = self._model_cooldowns.get(model)
+            if existing is None or until > existing:
+                self._model_cooldowns[model] = until
+            return cooldown
+
+    def _cooldown_remaining(self, model: str) -> float:
+        with self._balancer_lock:
+            until = self._model_cooldowns.get(model)
+            if until is None:
+                return 0.0
+            remaining = max(0.0, until - self.clock())
+            if remaining == 0.0:
+                self._model_cooldowns.pop(model, None)
+            return remaining
+
+    def _next_free_tier_model(self, cooled_model: str) -> Optional[str]:
+        try:
+            start = GEMINI_FREE_TIER_MODELS.index(cooled_model)
+        except ValueError:
+            start = -1
+        for offset in range(1, len(GEMINI_FREE_TIER_MODELS) + 1):
+            candidate = GEMINI_FREE_TIER_MODELS[(start + offset) % len(GEMINI_FREE_TIER_MODELS)]
+            if self._cooldown_remaining(candidate) == 0.0:
+                return candidate
+        remaining = [
+            self._cooldown_remaining(model)
+            for model in GEMINI_FREE_TIER_MODELS
+            if self._cooldown_remaining(model) > 0.0
+        ]
+        if remaining:
+            wait = min(65.0, min(remaining))
+            if self.status_callback:
+                self.status_callback(
+                    f"All Gemini free-tier models are cooling down — waiting {wait:.0f}s"
+                )
+            self.sleep_fn(wait)
+            for candidate in GEMINI_FREE_TIER_MODELS:
+                if self._cooldown_remaining(candidate) == 0.0:
+                    return candidate
+        return None
+
+    def _prepare_free_tier_gemini(self, cfg: ProviderConfig) -> bool:
+        if cfg.model not in GEMINI_FREE_TIER_MODELS:
+            return False
+        if self._cooldown_remaining(cfg.model) == 0.0:
+            return False
+        next_model = self._next_free_tier_model(cfg.model)
+        if next_model:
+            old_model = cfg.model
+            cfg.model = next_model
+            if hasattr(cfg.adapter, "model"):
+                cfg.adapter.model = next_model
+            status = f"Cooldown active on {old_model} — rotating to {next_model}"
+            if self.status_callback:
+                self.status_callback(status)
+            return True
+        return False
+
+    def _pacing_wait(self, cfg: ProviderConfig) -> bool:
+        if not self.free_tier_pacing:
+            return True
+        if cfg.model not in GEMINI_FREE_TIER_MODELS:
+            return True
+        now = self.clock()
+        with self._balancer_lock:
+            last = self._model_last_request.get(cfg.model)
+            if last is not None:
+                elapsed = max(0.0, now - last)
+                wait = max(0.0, self.min_request_interval_sec - elapsed)
+            else:
+                wait = 0.0
+            if wait > 0.0:
+                if self.status_callback:
+                    self.status_callback(
+                        f"Pacing {cfg.model} — waiting {wait:.1f}s"
+                    )
+                self.sleep_fn(wait)
+                now = self.clock()
+            self._model_last_request[cfg.model] = now
+        return True
 
     def call(
         self,
@@ -131,31 +281,39 @@ class ModelRouter:
         messages: list[dict[str, Any]],
         tool_schemas: list[dict[str, Any]],
     ) -> tuple[str, ModelTurnResponse]:
-        """
-        Invoke the routed provider chain for `role`.
-        Returns (provider_name_used, ModelTurnResponse).
-        """
+        """Invoke the routed provider chain with cooldown, pacing, and free-tier rotation."""
         chain = self.role_routes.get(role) or list(self.providers.keys())
         safe_messages = self.redactor.redact_messages(messages)
         last_error: Optional[Exception] = None
 
         for provider_name in chain:
             cfg = self.providers[provider_name]
-            message_chars = sum(len(str(m.get("content", ""))) for m in safe_messages)
-            estimated_input_tokens = max(1, message_chars // 4)
-            estimated_cost = (
-                (estimated_input_tokens / 1_000_000) * cfg.input_cost_per_1m
-                + (1024 / 1_000_000) * cfg.output_cost_per_1m
-            )
-            reservation_id = self.cost_meter.reserve(estimated_cost)
             for attempt in range(self.max_retries + 1):
+                if provider_name == "gemini" and cfg.model in GEMINI_FREE_TIER_MODELS:
+                    rotated = self._prepare_free_tier_gemini(cfg)
+                    if rotated:
+                        status = f"Rotating Gemini free-tier model to {cfg.model}"
+                        if self.status_callback:
+                            self.status_callback(status)
+                if not self._pacing_wait(cfg):
+                    continue
+
+                message_chars = sum(len(str(m.get("content", ""))) for m in safe_messages)
+                estimated_input_tokens = max(1, message_chars // 4)
+                estimated_cost = CostMeter.estimate_for_model(
+                    cfg.model,
+                    estimated_input_tokens,
+                    1024,
+                )
+                reservation_id = self.cost_meter.reserve(estimated_cost)
                 try:
                     resp = cfg.adapter(safe_messages, tool_schemas)
                     cost = resp.cost_usd
                     if cost == 0.0 and (resp.input_tokens or resp.output_tokens):
-                        cost = (
-                            (resp.input_tokens / 1_000_000) * cfg.input_cost_per_1m
-                            + (resp.output_tokens / 1_000_000) * cfg.output_cost_per_1m
+                        cost = CostMeter.estimate_for_model(
+                            cfg.model,
+                            resp.input_tokens,
+                            resp.output_tokens,
                         )
                         resp.cost_usd = cost
 
@@ -166,19 +324,49 @@ class ModelRouter:
                         resp.output_tokens,
                         cost,
                     )
+                    with self._balancer_lock:
+                        self._model_cooldowns.pop(cfg.model, None)
+                        self._model_cooldown_attempts.pop(cfg.model, None)
                     return provider_name, resp
 
                 except ProviderError as err:
                     last_error = err
+                    if provider_name == "gemini" and cfg.model in GEMINI_FREE_TIER_MODELS and err.status_code == 429:
+                        old_model = cfg.model
+                        retry_after = err.retry_after
+                        message_lower = str(err).lower()
+                        daily_exhausted = (
+                            retry_after is not None and retry_after > 300
+                        ) or "daily" in message_lower or "quota exceeded" in message_lower
+                        cooldown = self._mark_gemini_cooldown(
+                            old_model,
+                            retry_after=retry_after,
+                            daily=daily_exhausted,
+                        )
+                        next_model = self._next_free_tier_model(cfg.model)
+                        if next_model:
+                            cfg.model = next_model
+                            if hasattr(cfg.adapter, "model"):
+                                cfg.adapter.model = next_model
+                            status = (
+                                f"Rate limit on {old_model} — rotating to {next_model}"
+                            )
+                            if self.status_callback:
+                                self.status_callback(status)
+                        else:
+                            status = f"Rate limit on {old_model} — waiting {cooldown:.0f}s"
+                            if self.status_callback:
+                                self.status_callback(status)
+                        continue
+
                     if err.is_retryable and attempt < self.max_retries:
                         if err.retry_after is not None:
                             delay = max(0.0, err.retry_after)
                         else:
-                            jitter = random.uniform(0.0, self.base_delay_sec)
+                            jitter = self.random_fn(0.0, self.base_delay_sec)
                             delay = self.base_delay_sec * (2**attempt) + jitter
                         self.sleep_fn(delay)
                         continue
-                    # Exhausted retries or non-retryable -> fail over to next provider
                     break
             self.cost_meter.rollback_reservation(reservation_id, estimated_cost)
 

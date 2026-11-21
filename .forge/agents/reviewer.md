@@ -1,7 +1,7 @@
 ---
 name: reviewer
 description: Reviews diffs for correctness, maintainability, and adherence to specs.
-model: gemini/gemini-2.5-flash
+model: gemini/gemini-3.8-flash
 tools:
   - Read
   - Glob

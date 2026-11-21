@@ -1,7 +1,7 @@
 ---
 name: implementer
 description: Writes and edits production code cleanly in an isolated workspace.
-model: gemini/gemini-2.5-flash
+model: gemini/gemini-3.8-flash
 tools:
   - Read
   - Write

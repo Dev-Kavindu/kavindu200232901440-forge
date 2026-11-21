@@ -19,11 +19,49 @@ def _retry_after(headers: Any) -> Optional[float]:
         return None
 
 
+def _sanitize_gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Inline $ref/$defs and strip JSON Schema fields unsupported by Gemini API."""
+    defs = schema.get("$defs", {})
+
+    def _clean(node: Any) -> Any:
+        if isinstance(node, list):
+            return [_clean(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+
+        if "$ref" in node:
+            ref_name = str(node["$ref"]).split("/")[-1]
+            if ref_name in defs:
+                return _clean(defs[ref_name])
+            return {"type": "object"}
+
+        if "anyOf" in node:
+            non_null = [opt for opt in node["anyOf"] if isinstance(opt, dict) and opt.get("type") != "null"]
+            if non_null:
+                cleaned = _clean(non_null[0])
+                if isinstance(cleaned, dict):
+                    cleaned["nullable"] = True
+                    if "description" in node and "description" not in cleaned:
+                        cleaned["description"] = node["description"]
+                return cleaned
+
+        skip = {"$defs", "$ref", "title", "default", "additionalProperties", "$schema"}
+        out: dict[str, Any] = {}
+        for k, v in node.items():
+            if k in skip:
+                continue
+            out[k] = _clean(v)
+        return out
+
+    cleaned = _clean(schema)
+    return cleaned if isinstance(cleaned, dict) else {"type": "object", "properties": {}}
+
+
 class OpenAIProviderAdapter:
     def __init__(
         self,
         api_key: str,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6.2-sol",
         base_url: str = "https://api.openai.com/v1",
         timeout_seconds: float = 60.0,
     ) -> None:
@@ -106,7 +144,7 @@ class GeminiProviderAdapter:
     def __init__(
         self,
         api_key: str,
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.8-flash",
         base_url: str = "https://generativelanguage.googleapis.com/v1beta",
         timeout_seconds: float = 60.0,
     ) -> None:
@@ -116,6 +154,8 @@ class GeminiProviderAdapter:
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
+        self._call_counter = 0
+        self._thought_signatures: dict[str, str] = {}
 
     def __call__(self, messages: list[dict[str, Any]], tool_schemas: list[dict[str, Any]]) -> ModelTurnResponse:
         system_parts: list[str] = []
@@ -128,9 +168,41 @@ class GeminiProviderAdapter:
                     system_parts.append(content)
                 continue
             if role == "tool":
+                tool_name = str(message.get("name") or "tool")
+                try:
+                    resp_obj = json.loads(content) if isinstance(content, str) else content
+                    if not isinstance(resp_obj, dict):
+                        resp_obj = {"result": resp_obj}
+                except Exception:
+                    resp_obj = {"result": str(content)}
+                contents.append(
+                    {
+                        "role": "user",
+                        "parts": [{"functionResponse": {"name": tool_name, "response": resp_obj}}],
+                    }
+                )
                 continue
-            gemini_role = "model" if role == "assistant" else "user"
-            contents.append({"role": gemini_role, "parts": [{"text": content if isinstance(content, str) else json.dumps(content)}]})
+            if role == "assistant":
+                parts: list[dict[str, Any]] = []
+                if isinstance(content, str) and content.strip():
+                    parts.append({"text": content})
+                for tc in message.get("tool_calls") or []:
+                    tc_id = str(tc.get("id") or "")
+                    fc_part: dict[str, Any] = {
+                        "functionCall": {
+                            "name": str(tc.get("name") or ""),
+                            "args": tc.get("arguments") or {},
+                        },
+                        "thoughtSignature": self._thought_signatures.get(
+                            tc_id, "skip_thought_signature_validator"
+                        ),
+                    }
+                    parts.append(fc_part)
+                if parts:
+                    contents.append({"role": "model", "parts": parts})
+                continue
+            text = content if isinstance(content, str) else json.dumps(content)
+            contents.append({"role": "user", "parts": [{"text": text}]})
 
         payload: dict[str, Any] = {"contents": contents}
         if system_parts:
@@ -142,7 +214,7 @@ class GeminiProviderAdapter:
                         {
                             "name": schema["name"],
                             "description": schema.get("description", ""),
-                            "parameters": schema["parameters"],
+                            "parameters": _sanitize_gemini_schema(schema["parameters"]),
                         }
                         for schema in tool_schemas
                     ]
@@ -179,9 +251,14 @@ class GeminiProviderAdapter:
                     text_parts.append(part["text"])
                 function_call = part.get("functionCall")
                 if function_call:
+                    self._call_counter += 1
+                    call_id = f"gemini-{self._call_counter}"
+                    thought_sig = part.get("thoughtSignature")
+                    if thought_sig:
+                        self._thought_signatures[call_id] = str(thought_sig)
                     tool_calls.append(
                         ToolCallRequest(
-                            call_id=f"gemini-{len(tool_calls)}",
+                            call_id=call_id,
                             tool_name=str(function_call.get("name") or ""),
                             arguments=function_call.get("args") or {},
                         )

@@ -1,7 +1,7 @@
 ---
 name: security_auditor
 description: Audits code for prompt injection, secret leaks, and unsafe shell/file operations.
-model: gemini/gemini-2.5-flash
+model: gemini/gemini-3.8-flash
 tools:
   - Read
   - Glob

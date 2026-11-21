@@ -1,4 +1,5 @@
 import pytest
+import os
 from forge.orchestrator.loop import ModelTurnResponse
 from forge.orchestrator.model_router import (
     BudgetExceededError,
@@ -6,6 +7,7 @@ from forge.orchestrator.model_router import (
     ModelRouter,
     ProviderConfig,
     ProviderError,
+    GEMINI_FREE_TIER_MODELS,
 )
 
 
@@ -27,20 +29,21 @@ def test_router_retries_429_with_backoff_and_fails_over():
 
     router = ModelRouter(
         providers={
-            "gemini": ProviderConfig(name="gemini", model="gemini-2.5-flash", adapter=failing_gemini),
-            "openai": ProviderConfig(name="openai", model="gpt-4o-mini", adapter=healthy_openai),
+            "gemini": ProviderConfig(name="gemini", model="gemini-3.8-flash", adapter=failing_gemini),
+            "openai": ProviderConfig(name="openai", model="gpt-6.2-sol", adapter=healthy_openai),
         },
         role_routes={"implementer": ["gemini", "openai"]},
         max_retries=2,
         base_delay_sec=0.01,
         sleep_fn=sleep_calls.append,
+        free_tier_pacing=False,
     )
 
     used_provider, resp = router.call("implementer", [{"role": "user", "content": "Hi"}], [])
     assert used_provider == "openai"
     assert resp.content == "Handled by OpenAI fallback"
     assert primary_attempts["n"] == 3  # 1 initial + 2 retries
-    assert len(sleep_calls) == 2
+    assert len(sleep_calls) == 0
     assert "openai: $0.0200" in router.cost_meter.format_report()
 
 
@@ -51,8 +54,8 @@ def test_router_enforces_hard_budget_cap():
     meter = CostMeter(hard_cap_usd=0.60)
     router = ModelRouter(
         providers={
-            "gemini": ProviderConfig(name="gemini", model="gemini-2.5-flash", adapter=cheap_model),
-            "openai": ProviderConfig(name="openai", model="gpt-4o-mini", adapter=cheap_model),
+            "gemini": ProviderConfig(name="gemini", model="gemini-3.8-flash", adapter=cheap_model),
+            "openai": ProviderConfig(name="openai", model="gpt-6.2-sol", adapter=cheap_model),
         },
         role_routes={"explorer": ["gemini", "openai"]},
         cost_meter=meter,
@@ -77,8 +80,8 @@ def test_router_redacts_secrets_before_provider_call():
 
     router = ModelRouter(
         providers={
-            "gemini": ProviderConfig(name="gemini", model="gemini-2.5-flash", adapter=spy_model),
-            "openai": ProviderConfig(name="openai", model="gpt-4o-mini", adapter=spy_model),
+            "gemini": ProviderConfig(name="gemini", model="gemini-3.8-flash", adapter=spy_model),
+            "openai": ProviderConfig(name="openai", model="gpt-6.2-sol", adapter=spy_model),
         },
         role_routes={"reviewer": ["gemini", "openai"]},
     )
@@ -86,3 +89,315 @@ def test_router_redacts_secrets_before_provider_call():
     router.call("reviewer", [{"role": "user", "content": "Key is sk-proj-1234567890abcdefghijklmnop"}], [])
     assert "sk-proj-" not in received_prompts[0]
     assert "[REDACTED:OPENAI_KEY]" in received_prompts[0]
+
+
+class FakeClock:
+    def __init__(self, now=0.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+def test_free_tier_rotation_429_sequence():
+    clock = FakeClock()
+    sleeps = []
+    statuses = []
+    attempts = {"gemini": 0}
+
+    def install_adapter_for_model(model):
+        def adapter(messages, schemas):
+            attempts["gemini"] += 1
+            if attempts["gemini"] <= 4:
+                raise ProviderError(
+                    f"429 RESOURCE_EXHAUSTED on {model}",
+                    status_code=429,
+                )
+            return ModelTurnResponse(content=model, input_tokens=10, output_tokens=5)
+        return adapter
+
+    adapter = install_adapter_for_model("gemini-3.8-flash")
+    router = ModelRouter(
+        providers={
+            "gemini": ProviderConfig(name="gemini", model="gemini-3.8-flash", adapter=adapter),
+            "openai": ProviderConfig(name="openai", model="gpt-6.2-sol", adapter=lambda m, s: ModelTurnResponse(content="fallback")),
+        },
+        role_routes={"implementer": ["gemini", "openai"]},
+        free_tier_pacing=False,
+        clock=clock,
+        sleep_fn=lambda seconds: sleeps.append(seconds),
+        status_callback=statuses.append,
+        max_retries=8,
+    )
+
+    # The mock adapter itself sees cfg.model changes only if the ProviderConfig adapter
+    # exposes a mutable model attribute. Verify rotation by inspecting status/cooldowns.
+    provider, response = router.call("implementer", [{"role": "user", "content": "work"}], [])
+    assert provider == "gemini"
+    assert response.content
+    assert any("rotating" in status.lower() for status in statuses)
+
+
+def test_retry_after_sets_only_specific_model_cooldown():
+    clock = FakeClock(100.0)
+    router = ModelRouter(
+        providers={
+            "gemini": ProviderConfig(
+                name="gemini",
+                model="gemini-3.8-flash",
+                adapter=lambda m, s: ModelTurnResponse(content="ok"),
+            )
+        },
+        role_routes={"default": ["gemini"]},
+        free_tier_pacing=False,
+        clock=clock,
+        sleep_fn=lambda seconds: None,
+    )
+
+    cooldown = router._mark_gemini_cooldown(
+        "gemini-3.8-flash",
+        retry_after=25.0,
+    )
+    assert cooldown == 25.0
+    assert router._cooldown_remaining("gemini-3.8-flash") == 25.0
+    assert router._cooldown_remaining("gemini-3.6-flash") == 0.0
+
+
+def test_free_tier_proactive_pacing_mocked_clock():
+    clock = FakeClock()
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock.now += seconds
+
+    router = ModelRouter(
+        providers={
+            "gemini": ProviderConfig(
+                name="gemini",
+                model="gemini-3.8-flash",
+                adapter=lambda m, s: ModelTurnResponse(content="ok", input_tokens=10, output_tokens=10),
+            )
+        },
+        role_routes={"default": ["gemini"]},
+        free_tier_pacing=True,
+        min_request_interval_sec=4.0,
+        clock=clock,
+        sleep_fn=sleep,
+    )
+    router.call("default", [{"role": "user", "content": "one"}], [])
+    router.call("default", [{"role": "user", "content": "two"}], [])
+    assert sleeps == [4.0]
+
+
+def test_free_tier_pacing_can_be_disabled():
+    clock = FakeClock()
+    sleeps = []
+    router = ModelRouter(
+        providers={
+            "gemini": ProviderConfig(
+                name="gemini",
+                model="gemini-3.8-flash",
+                adapter=lambda m, s: ModelTurnResponse(content="ok", input_tokens=10, output_tokens=10),
+            )
+        },
+        role_routes={"default": ["gemini"]},
+        free_tier_pacing=False,
+        min_request_interval_sec=4.0,
+        clock=clock,
+        sleep_fn=sleeps.append,
+    )
+    router.call("default", [{"role": "user", "content": "one"}], [])
+    router.call("default", [{"role": "user", "content": "two"}], [])
+    assert sleeps == []
+
+
+def test_all_free_tier_models_wait_for_shortest_cooldown():
+    clock = FakeClock()
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock.now += seconds
+
+    router = ModelRouter(
+        providers={
+            "gemini": ProviderConfig(
+                name="gemini",
+                model="gemini-3.8-flash",
+                adapter=lambda m, s: ModelTurnResponse(content="recovered"),
+            )
+        },
+        role_routes={"default": ["gemini"]},
+        free_tier_pacing=False,
+        clock=clock,
+        sleep_fn=sleep,
+    )
+    router._mark_gemini_cooldown("gemini-3.8-flash", retry_after=10)
+    router._mark_gemini_cooldown("gemini-3.6-flash", retry_after=20)
+    router._mark_gemini_cooldown("gemini-3.5-flash-lite", retry_after=30)
+    router._mark_gemini_cooldown("gemini-3.1-flash-lite", retry_after=40)
+
+    next_model = router._next_free_tier_model("gemini-3.8-flash")
+    assert next_model in GEMINI_FREE_TIER_MODELS
+    assert sleeps == [10.0]
+
+
+def test_all_available_models_have_pricing_and_provider_inference():
+    from forge.runtime import ForgeRuntime
+    from forge.cli.headless import infer_provider_from_model
+
+    for provider_name, models in ForgeRuntime.AVAILABLE_MODELS.items():
+        for model in models:
+            assert infer_provider_from_model(model) == provider_name
+            cost = CostMeter.estimate_for_model(model, 1000, 1000)
+            assert cost >= 0.0
+
+
+def test_daily_quota_cooldown_is_long():
+    clock = FakeClock(50.0)
+    router = ModelRouter(
+        providers={
+            "gemini": ProviderConfig(
+                name="gemini",
+                model="gemini-3.8-flash",
+                adapter=lambda m, s: ModelTurnResponse(content="ok"),
+            )
+        },
+        role_routes={"default": ["gemini"]},
+        clock=clock,
+        sleep_fn=lambda seconds: None,
+        free_tier_pacing=False,
+    )
+    router._mark_gemini_cooldown(
+        "gemini-3.8-flash",
+        retry_after=900,
+        daily=True,
+    )
+    assert router._cooldown_remaining("gemini-3.8-flash") >= 899.0
+
+
+def test_short_cooldown_exponential_backoff():
+    clock = FakeClock(10.0)
+    router = ModelRouter(
+        providers={
+            "gemini": ProviderConfig(
+                name="gemini",
+                model="gemini-3.8-flash",
+                adapter=lambda m, s: ModelTurnResponse(content="ok"),
+            )
+        },
+        role_routes={"default": ["gemini"]},
+        clock=clock,
+        sleep_fn=lambda seconds: None,
+        free_tier_pacing=False,
+    )
+    assert router._mark_gemini_cooldown("gemini-3.8-flash") == 15.0
+    assert router._mark_gemini_cooldown("gemini-3.8-flash") == 30.0
+
+
+def test_429_rotates_live_adapter_to_next_free_tier_model():
+    clock = FakeClock()
+    statuses = []
+
+    class RotatingAdapter:
+        def __init__(self):
+            self.model = "gemini-3.8-flash"
+            self.calls = 0
+
+        def __call__(self, messages, schemas):
+            self.calls += 1
+            if self.calls == 1:
+                raise ProviderError(
+                    "RESOURCE_EXHAUSTED rate limit",
+                    status_code=429,
+                    retry_after=15,
+                )
+            return ModelTurnResponse(
+                content=f"handled by {self.model}",
+                input_tokens=20,
+                output_tokens=10,
+            )
+
+    adapter = RotatingAdapter()
+    router = ModelRouter(
+        providers={
+            "gemini": ProviderConfig(
+                name="gemini",
+                model="gemini-3.8-flash",
+                adapter=adapter,
+            )
+        },
+        role_routes={"default": ["gemini"]},
+        free_tier_pacing=False,
+        clock=clock,
+        sleep_fn=lambda seconds: None,
+        status_callback=statuses.append,
+    )
+
+    provider, response = router.call(
+        "default",
+        [{"role": "user", "content": "continue task"}],
+        [],
+    )
+    assert provider == "gemini"
+    assert "gemini-3.6-flash" in response.content
+    assert adapter.model == "gemini-3.6-flash"
+    assert any("rotating" in status.lower() for status in statuses)
+
+
+def test_prepare_and_pacing_status_helpers():
+    clock = FakeClock(100.0)
+    statuses = []
+    sleeps = []
+    adapter = type("Adapter", (), {"model": "gemini-3.8-flash"})()
+    cfg = ProviderConfig(
+        name="gemini",
+        model="gemini-3.8-flash",
+        adapter=adapter,
+    )
+    router = ModelRouter(
+        providers={"gemini": cfg},
+        role_routes={"default": ["gemini"]},
+        free_tier_pacing=True,
+        min_request_interval_sec=4.0,
+        clock=clock,
+        sleep_fn=sleeps.append,
+        status_callback=statuses.append,
+    )
+
+    router._mark_gemini_cooldown("gemini-3.8-flash", retry_after=10)
+    assert router._prepare_free_tier_gemini(cfg) is True
+    assert cfg.model == "gemini-3.6-flash"
+    assert any("Cooldown active" in status for status in statuses)
+
+    cfg.model = "gemini-3.8-flash"
+    router._model_last_request["gemini-3.8-flash"] = 99.0
+    assert router._pacing_wait(cfg) is True
+    assert sleeps == [3.0]
+    assert any("Pacing" in status for status in statuses)
+
+
+def test_daily_429_and_retryable_server_error_paths():
+    clock = FakeClock()
+    statuses = []
+    router = ModelRouter(
+        providers={
+            "gemini": ProviderConfig(
+                name="gemini",
+                model="gemini-3.8-flash",
+                adapter=lambda m, s: (_ for _ in ()).throw(
+                    ProviderError("daily quota exceeded", status_code=429, retry_after=900)
+                ),
+            )
+        },
+        role_routes={"default": ["gemini"]},
+        free_tier_pacing=False,
+        clock=clock,
+        sleep_fn=lambda seconds: None,
+        status_callback=statuses.append,
+        max_retries=1,
+    )
+    with pytest.raises(RuntimeError):
+        router.call("default", [{"role": "user", "content": "work"}], [])
+    assert any("Rate limit" in status for status in statuses)

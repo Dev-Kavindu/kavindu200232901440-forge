@@ -37,7 +37,7 @@ DEFAULT_SUBAGENTS: dict[str, str] = {
     "explorer.md": """---
 name: explorer
 description: Fast read-only codebase explorer for locating symbols, files, and architecture.
-model: gemini/gemini-2.5-flash-lite
+model: gemini/gemini-3.5-flash-lite
 tools:
   - Read
   - Glob
@@ -48,7 +48,7 @@ You are the Explorer subagent. Inspect the repository using read-only tools and 
     "architect.md": """---
 name: architect
 description: Designs technical plans, interfaces, and migration strategies.
-model: gemini/gemini-2.5-flash
+model: gemini/gemini-3.8-flash
 tools:
   - Read
   - Glob
@@ -59,7 +59,7 @@ You are the Architect subagent. Produce a clear, minimal design plan with exact 
     "implementer.md": """---
 name: implementer
 description: Writes and edits production code cleanly in an isolated workspace.
-model: gemini/gemini-2.5-flash
+model: gemini/gemini-3.8-flash
 tools:
   - Read
   - Write
@@ -74,7 +74,7 @@ You are the Implementer subagent. Read files before editing, apply minimal exact
     "tester.md": """---
 name: tester
 description: Writes and executes automated tests and verifies edge cases.
-model: gemini/gemini-2.5-flash
+model: gemini/gemini-3.8-flash
 tools:
   - Read
   - Write
@@ -88,7 +88,7 @@ You are the Tester subagent. Write deterministic offline unit tests, run the tes
     "reviewer.md": """---
 name: reviewer
 description: Reviews diffs for correctness, maintainability, and adherence to specs.
-model: gemini/gemini-2.5-flash
+model: gemini/gemini-3.8-flash
 tools:
   - Read
   - Glob
@@ -99,7 +99,7 @@ You are the Reviewer subagent. Inspect the diff, flag bugs or missing edge cases
     "security_auditor.md": """---
 name: security_auditor
 description: Audits code for prompt injection, secret leaks, and unsafe shell/file operations.
-model: gemini/gemini-2.5-flash
+model: gemini/gemini-3.8-flash
 tools:
   - Read
   - Glob
@@ -137,7 +137,7 @@ def parse_subagent_markdown(path: Path) -> SubagentSpec:
     return SubagentSpec(
         name=meta["name"],
         description=meta.get("description", ""),
-        model=meta.get("model", "gemini/gemini-2.5-flash"),
+        model=meta.get("model", "gemini/gemini-3.8-flash"),
         tools=meta.get("tools", []),
         prompt=body,
     )

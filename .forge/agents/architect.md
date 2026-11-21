@@ -1,7 +1,7 @@
 ---
 name: architect
 description: Designs technical plans, interfaces, and migration strategies.
-model: gemini/gemini-2.5-flash
+model: gemini/gemini-3.8-flash
 tools:
   - Read
   - Glob

@@ -308,3 +308,94 @@ def test_provider_transport_errors_are_structured():
 
     assert getattr(openai_error.value, "status_code", 0) == 503
     assert getattr(gemini_error.value, "status_code", 0) == 503
+ 
+
+def test_runtime_missing_selected_provider_api_key(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="Missing API key.*OPENAI_API_KEY"):
+        ForgeRuntime(
+            workspace_root=tmp_path,
+            provider="openai",
+            model="gpt-6.2-sol",
+            dry_run=False,
+            config_store=__import__("forge.config_store", fromlist=["GlobalConfigStore"]).GlobalConfigStore(tmp_path / "global"),
+        )
+
+
+def test_runtime_auto_infers_provider_and_missing_gemini_key(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="Missing API key.*GEMINI_API_KEY"):
+        ForgeRuntime(
+            workspace_root=tmp_path,
+            model="gemini-3.1-pro-preview",
+            dry_run=False,
+            config_store=__import__("forge.config_store", fromlist=["GlobalConfigStore"]).GlobalConfigStore(tmp_path / "global"),
+        )
+
+
+def test_runtime_live_model_switch_and_available_models(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-placeholder")
+    monkeypatch.setenv("GEMINI_API_KEY", "offline-placeholder")
+    runtime = ForgeRuntime(
+        workspace_root=tmp_path,
+        provider="openai",
+        model="gpt-6.2-sol",
+    )
+
+    available = runtime.list_available_models()
+    assert "openai" in available
+    assert "gemini" in available
+
+    message = runtime.set_active_model("gemini", "gemini-3.1-pro-preview")
+    assert "gemini-3.1-pro-preview" in message
+    assert runtime.active_provider == "gemini"
+    assert runtime.active_model == "gemini-3.1-pro-preview"
+    assert runtime.model_router.role_routes["default"][0] == "gemini"
+
+
+def test_runtime_infers_model_provider_and_rejects_unknown(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-placeholder")
+    monkeypatch.setenv("GEMINI_API_KEY", "offline-placeholder")
+    runtime = ForgeRuntime(workspace_root=tmp_path)
+
+    assert runtime.infer_provider("gpt-6.2-sol") == "openai"
+    assert runtime.infer_provider("gemini-3.8-flash") == "gemini"
+    assert runtime.infer_provider("unknown-model") is None
+
+    with pytest.raises(ValueError, match="Unknown provider"):
+        runtime.set_active_model("anthropic", "claude")
+
+
+def test_runtime_set_model_infers_provider(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-placeholder")
+    monkeypatch.setenv("GEMINI_API_KEY", "offline-placeholder")
+    runtime = ForgeRuntime(workspace_root=tmp_path)
+
+    message = runtime.set_active_model(None, "gemini-3.8-flash")
+    assert "gemini" in message
+    assert runtime.active_provider == "gemini"
+    assert runtime.active_model == "gemini-3.8-flash"
+
+
+def test_runtime_set_model_validation(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-placeholder")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    runtime = ForgeRuntime(
+        workspace_root=tmp_path,
+        config_store=__import__("forge.config_store", fromlist=["GlobalConfigStore"]).GlobalConfigStore(tmp_path / "global"),
+    )
+
+    with pytest.raises(ValueError, match="cannot be empty"):
+        runtime.set_active_model("openai", " ")
+
+    with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
+        runtime.set_active_model("gemini", "gemini-3.8-flash")
+
+
+def test_runtime_dry_run_model_switch(tmp_path: Path):
+    runtime = ForgeRuntime(workspace_root=tmp_path, dry_run=True)
+    message = runtime.set_active_model("openai", "gpt-6.2-sol")
+    assert "dry-run" in message
+    assert runtime.active_model == "gpt-6.2-sol"

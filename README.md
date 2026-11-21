@@ -2,7 +2,7 @@
 
 [![Python 3.10–3.13](https://img.shields.io/badge/python-3.10%E2%80%933.13-blue.svg)](https://www.python.org/)
 [![Package Manager: uv](https://img.shields.io/badge/package%20manager-uv-purple.svg)](https://docs.astral.sh/uv/)
-[![Tests](https://img.shields.io/badge/tests-85%20passed-brightgreen.svg)](#testing-and-quality-gates)
+[![Tests](https://img.shields.io/badge/tests-131%20passed-brightgreen.svg)](#testing-and-quality-gates)
 [![Coverage](https://img.shields.io/badge/coverage-88%25-brightgreen.svg)](#testing-and-quality-gates)
 [![Architecture](https://img.shields.io/badge/architecture-8--layer-orange.svg)](#8-layer-architecture)
 [![Status](https://img.shields.io/badge/status-production--hardening-blue.svg)](#known-boundaries)
@@ -27,6 +27,8 @@ FORGE can inspect repositories, plan changes, invoke typed tools, execute policy
   - One-provider or multi-provider failover chains
   - Jittered retries and `Retry-After` handling
   - Role-based routing
+- **Dynamic model selection**: `--provider`, `--model`, and live `/model` switching without editing `.env`.
+- **Gemini free-tier balancer**: per-model cooldowns, ordered rotation across four separate free quotas, RPM pacing, and injectable clock/sleep behavior for offline tests.
 - **Thread-safe `CostMeter`**: reserve/commit/rollback accounting prevents concurrent subagent calls from exceeding the hard USD cap.
 
 ### Security and Policy
@@ -221,10 +223,13 @@ Set one or both provider keys in `.env`:
 
 ```dotenv
 OPENAI_API_KEY=your-openai-api-key
-OPENAI_MODEL=gpt-4o-mini
+OPENAI_MODEL=gpt-6.2-sol
 
 GEMINI_API_KEY=your-gemini-api-key
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.8-flash
+
+FORGE_FREE_TIER_PACING=1
+FORGE_MIN_REQUEST_INTERVAL_SEC=4.0
 ```
 
 Do not commit real credentials. `.env` is excluded by repository Git rules.
@@ -277,6 +282,34 @@ Use `--allow-headless-approval` only in a trusted, isolated environment. Permiss
 uv run forge -p "Summarize the repository" --output-format text
 ```
 
+### Select a provider or model
+
+```bash
+uv run forge -p "Implement the migration" --provider openai --model gpt-6.2-sol
+uv run forge -p "Review the architecture" --provider gemini --model gemini-3.8-flash
+uv run forge -p "Debug the failing test" --model gemini-3.6-flash
+```
+
+Provider inference accepts `gpt-*` for OpenAI and `gemini-*` for Gemini. An explicit `--provider` is not required when the model prefix is unambiguous.
+
+### Interactive model switching
+
+With no `-p`/`--prompt`, FORGE opens the interactive TUI:
+
+```bash
+uv run forge
+```
+
+Inside the TUI:
+
+```text
+/model
+/model gemini-3.6-flash
+/model openai:gpt-6.2-astra
+```
+
+`/model` lists active and available provider/model selections. Gemini free-tier models are labeled `[free-tier]`.
+
 ### Exit Codes
 
 | Code | Meaning |
@@ -305,14 +338,63 @@ uv run pytest --cov=src/forge --cov-report=term-missing
 
 ### Current verified baseline
 
-- **85 tests passed**
+- **131 tests passed**
 - **0 skipped**
 - **88% statement coverage**
 - **18 test modules**
-- **2,273 executable statements**
-- **276 missed statements**
+- **2,774 executable statements**
+- **351 missed statements**
 
 Tests do not require live provider network calls.
+
+### Available Models
+
+#### Gemini
+
+| Model | Intended use | Quota label |
+|---|---|---|
+| `gemini-3.8-flash` | Default free-tier coding and agentic model | `[free-tier]` |
+| `gemini-3.6-flash` | Balanced general agentic fallback | `[free-tier]` |
+| `gemini-3.5-flash-lite` | Fast high-throughput fallback | `[free-tier]` |
+| `gemini-3.1-flash-lite` | Lightweight fallback | `[free-tier]` |
+| `gemini-4-hydrogen` | Paid coding and agents | standard |
+| `gemini-4-carbon` | Paid flagship reasoning and coding | standard |
+| `gemini-4-neon` | Paid frontier complex engineering | standard |
+| `gemini-4-argon` | Paid deep-work frontier model | standard |
+| `gemini-3.1-pro-preview` | Gemini 3 Pro preview | standard |
+| `gemini-3-flash-preview` | Gemini 3 Flash preview | standard |
+
+#### OpenAI
+
+| Model | Intended use |
+|---|---|
+| `gpt-6.2-sol` | Default coding and agent model |
+| `gpt-6.2-astra` | Flagship frontier reasoning and coding |
+| `gpt-6.1-terra` | Fast mid-tier reasoning and writing |
+| `gpt-6-luna` | Ultra-cheap high-volume model |
+| `gpt-6.1-sol` | Previous-generation Sol |
+| `gpt-6-sol` | Previous-generation Sol |
+| `gpt-6-astra` | Previous-generation Astra |
+
+### Gemini Free-Tier Rotation
+
+FORGE tracks cooldown separately for each of the four free-tier Gemini models. A Gemini HTTP 429 or `RESOURCE_EXHAUSTED` response:
+
+1. Cools down only the model that returned 429.
+2. Honors `Retry-After` when provided.
+3. Uses 15s → 30s → 60s-style exponential backoff for short cooldowns.
+4. Applies a longer cooldown for retry-after values over 300 seconds or daily/quota-exceeded messages.
+5. Rotates to the next non-cooled-down free-tier model.
+6. If every free-tier model is cooling down, waits up to a safe 65-second cap for the shortest remaining cooldown.
+
+Proactive pacing is enabled by default:
+
+```dotenv
+FORGE_FREE_TIER_PACING=1
+FORGE_MIN_REQUEST_INTERVAL_SEC=4.0
+```
+
+Set `FORGE_FREE_TIER_PACING=0` for paid Gemini accounts or when client-side pacing is not desired.
 
 ---
 

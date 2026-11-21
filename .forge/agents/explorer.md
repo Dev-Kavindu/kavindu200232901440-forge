@@ -1,7 +1,7 @@
 ---
 name: explorer
 description: Fast read-only codebase explorer for locating symbols, files, and architecture.
-model: gemini/gemini-2.5-flash-lite
+model: gemini/gemini-3.5-flash-lite
 tools:
   - Read
   - Glob

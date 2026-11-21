@@ -1,7 +1,7 @@
 ---
 name: tester
 description: Writes and executes automated tests and verifies edge cases.
-model: gemini/gemini-2.5-flash
+model: gemini/gemini-3.8-flash
 tools:
   - Read
   - Write
