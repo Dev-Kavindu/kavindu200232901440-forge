@@ -1,6 +1,37 @@
+# Environment and secrets
 .env
+.env.*
+!.env.example
+
+# Python
 __pycache__/
-.DS_Store
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# FORGE runtime state
+.forge/sessions/
+.forge/transcripts/
+.forge/worktrees/
+.forge/artifacts/
+.forge/todos.json
+
+# Legacy CrewAI runtime state
 .crewai/
 
-.coverage
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
