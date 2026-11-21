@@ -1,0 +1,176 @@
+import hashlib
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+try:
+    import tiktoken
+except ImportError:  # pragma: no cover
+    tiktoken = None
+
+
+class TokenCounter:
+    """Provider-aware token counter (FR-08)."""
+
+    def __init__(self) -> None:
+        self._enc = tiktoken.get_encoding("cl100k_base") if tiktoken else None
+
+    def count_text(self, text: str, provider: str = "openai") -> int:
+        if not text:
+            return 0
+        if self._enc is not None:
+            base = len(self._enc.encode(text))
+            # Slight provider adjustment factor for non-OpenAI tokenizers
+            if provider == "gemini":
+                return max(1, int(base * 1.02))
+            if provider == "anthropic":
+                return max(1, int(base * 1.05))
+            return base
+        return max(1, len(text) // 4)
+
+    def count_messages(self, messages: list[dict[str, Any]], provider: str = "openai") -> int:
+        total = 0
+        for msg in messages:
+            total += 4  # per-message framing overhead
+            content = msg.get("content", "")
+            if isinstance(content, str):
+                total += self.count_text(content, provider=provider)
+            else:
+                total += self.count_text(json.dumps(content, ensure_ascii=False), provider=provider)
+        return total
+
+
+class ToolOutputStore:
+    """Truncates large tool outputs while keeping the full copy retrievable (FR-08)."""
+
+    def __init__(self, store_dir: Optional[Path] = None, max_chars: int = 4000) -> None:
+        self.store_dir = store_dir
+        self.max_chars = max_chars
+        self._memory_store: dict[str, str] = {}
+
+    def process_output(self, raw_output: str) -> tuple[str, Optional[str]]:
+        """
+        Return (output_for_llm, artifact_id).
+        If raw_output exceeds max_chars, store full copy and return a truncated preview.
+        """
+        if len(raw_output) <= self.max_chars:
+            return raw_output, None
+
+        artifact_id = hashlib.sha256(raw_output.encode("utf-8")).hexdigest()[:12]
+        self._memory_store[artifact_id] = raw_output
+
+        if self.store_dir is not None:
+            self.store_dir.mkdir(parents=True, exist_ok=True)
+            (self.store_dir / f"{artifact_id}.txt").write_text(raw_output, encoding="utf-8")
+
+        head = raw_output[: self.max_chars // 2]
+        tail = raw_output[-(self.max_chars // 4) :]
+        truncated = (
+            f"{head}\n\n"
+            f"... [OUTPUT TRUNCATED: {len(raw_output)} chars total. "
+            f"Full copy saved as artifact_id='{artifact_id}'] ...\n\n"
+            f"{tail}"
+        )
+        return truncated, artifact_id
+
+    def retrieve(self, artifact_id: str) -> Optional[str]:
+        if artifact_id in self._memory_store:
+            return self._memory_store[artifact_id]
+        if self.store_dir is not None:
+            path = self.store_dir / f"{artifact_id}.txt"
+            if path.exists():
+                return path.read_text(encoding="utf-8")
+        return None
+
+
+@dataclass
+class CompactionState:
+    goal: str
+    plan: list[str] = field(default_factory=list)
+    decisions: list[str] = field(default_factory=list)
+    unresolved_errors: list[str] = field(default_factory=list)
+
+
+class ContextEngine:
+    """Manages token budgets, auto-compaction, truncation, and cache-friendly prompt ordering (FR-08)."""
+
+    def __init__(
+        self,
+        max_window_tokens: int = 128_000,
+        compact_threshold: float = 0.80,
+        provider: str = "openai",
+        output_store: Optional[ToolOutputStore] = None,
+    ) -> None:
+        self.max_window_tokens = max_window_tokens
+        self.compact_threshold = compact_threshold
+        self.provider = provider
+        self.counter = TokenCounter()
+        self.output_store = output_store or ToolOutputStore()
+
+    def token_usage(self, messages: list[dict[str, Any]]) -> int:
+        return self.counter.count_messages(messages, provider=self.provider)
+
+    def should_compact(self, messages: list[dict[str, Any]]) -> bool:
+        limit = int(self.max_window_tokens * self.compact_threshold)
+        return self.token_usage(messages) >= limit
+
+    def compact(
+        self,
+        messages: list[dict[str, Any]],
+        state: CompactionState,
+        keep_recent: int = 4,
+        summarizer_fn: Optional[Callable[[list[dict[str, Any]]], str]] = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Compact older turns while preserving system prompt, goal, plan,
+        decisions, unresolved errors, and the most recent turns.
+        """
+        system_msgs = [m for m in messages if m.get("role") == "system"]
+        non_system = [m for m in messages if m.get("role") != "system"]
+
+        if len(non_system) <= keep_recent:
+            return messages
+
+        older = non_system[:-keep_recent]
+        recent = non_system[-keep_recent:]
+
+        older_summary = (
+            summarizer_fn(older)
+            if summarizer_fn
+            else f"Compacted {len(older)} earlier messages."
+        )
+
+        preserved_block = [
+            "=== COMPACTED CONTEXT SUMMARY ===",
+            f"GOAL: {state.goal}",
+            "PLAN:\n" + ("\n".join(f"- {p}" for p in state.plan) if state.plan else "- None"),
+            "DECISIONS:\n" + ("\n".join(f"- {d}" for d in state.decisions) if state.decisions else "- None"),
+            "UNRESOLVED ERRORS:\n"
+            + ("\n".join(f"- {e}" for e in state.unresolved_errors) if state.unresolved_errors else "- None"),
+            f"EARLIER HISTORY SUMMARY:\n{older_summary}",
+        ]
+
+        summary_msg = {"role": "system", "content": "\n\n".join(preserved_block)}
+        return [*system_msgs, summary_msg, *recent]
+
+    def build_cache_friendly_messages(
+        self,
+        static_system_prompt: str,
+        tool_schemas: list[dict[str, Any]],
+        memory_context: str,
+        conversation_messages: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """
+        Order prompt with stable static prefix first (system -> tools -> memory)
+        and dynamic conversation last to maximize provider prompt-cache hits (>= 60%).
+        """
+        static_prefix = (
+            f"{static_system_prompt.strip()}\n\n"
+            f"=== REGISTERED TOOLS ===\n{json.dumps(tool_schemas, sort_keys=True)}\n\n"
+            f"=== PROJECT MEMORY ===\n{memory_context.strip()}"
+        )
+        return [
+            {"role": "system", "content": static_prefix},
+            *[m for m in conversation_messages if m.get("role") != "system"],
+        ]

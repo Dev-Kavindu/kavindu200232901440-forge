@@ -1,0 +1,58 @@
+from pathlib import Path
+from forge.tools.search_tools import (
+    GlobInput,
+    GrepInput,
+    SearchAndTodoToolSet,
+    TodoItem,
+    TodoWriteInput,
+)
+
+
+def test_glob_finds_nested_files_and_ignores_venv(tmp_path: Path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    (tmp_path / ".venv").mkdir()
+    (tmp_path / ".venv" / "ignored.py").write_text("x = 1\n", encoding="utf-8")
+
+    tools = SearchAndTodoToolSet(tmp_path)
+    res = tools.glob(GlobInput(pattern="**/*.py"))
+
+    assert res.ok is True
+    assert res.output["files"] == ["src/app.py"]
+
+
+def test_grep_matches_pattern(tmp_path: Path):
+    (tmp_path / "auth.py").write_text("def login():\n    return True\n", encoding="utf-8")
+    (tmp_path / "utils.py").write_text("def helper():\n    return 42\n", encoding="utf-8")
+
+    tools = SearchAndTodoToolSet(tmp_path)
+    res = tools.grep(GrepInput(pattern=r"def\s+login"))
+
+    assert res.ok is True
+    assert res.output["count"] == 1
+    assert "auth.py" in res.output["matches"][0]
+
+
+def test_grep_returns_structured_error_on_invalid_regex(tmp_path: Path):
+    tools = SearchAndTodoToolSet(tmp_path)
+    res = tools.grep(GrepInput(pattern="[unclosed"))
+
+    assert res.ok is False
+    assert res.error_code == "INVALID_REGEX"
+    assert res.next_action is not None
+
+
+def test_todo_write_tracks_items(tmp_path: Path):
+    tools = SearchAndTodoToolSet(tmp_path)
+    res = tools.todo_write(
+        TodoWriteInput(
+            todos=[
+                TodoItem(id="1", content="Explore codebase", status="completed"),
+                TodoItem(id="2", content="Implement JWT auth", status="in_progress"),
+            ]
+        )
+    )
+
+    assert res.ok is True
+    assert res.output["count"] == 2
+    assert len(tools.get_todos()) == 2

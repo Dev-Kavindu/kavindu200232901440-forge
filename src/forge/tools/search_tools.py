@@ -1,0 +1,161 @@
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Literal, Optional
+from pydantic import BaseModel, Field
+from .base import ToolResult
+
+DEFAULT_IGNORES = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
+
+
+class GlobInput(BaseModel):
+    pattern: str = Field(..., description="Glob pattern to match files (e.g., '**/*.py').")
+    path: Optional[str] = Field(None, description="Optional subdirectory to search within.")
+
+
+class GrepInput(BaseModel):
+    pattern: str = Field(..., min_length=1, description="Regex pattern to search for.")
+    path: Optional[str] = Field(None, description="Optional file or subdirectory to search within.")
+    glob: Optional[str] = Field(None, description="Optional file filter glob (e.g., '*.py').")
+    case_sensitive: bool = Field(True, description="Whether the regex search is case-sensitive.")
+    max_results: int = Field(100, ge=1, le=500, description="Maximum number of matching lines to return.")
+
+
+class TodoItem(BaseModel):
+    id: str = Field(..., description="Unique identifier for the todo item.")
+    content: str = Field(..., description="Description of the task.")
+    status: Literal["pending", "in_progress", "completed"] = Field("pending")
+
+
+class TodoWriteInput(BaseModel):
+    todos: list[TodoItem] = Field(..., description="Full updated list of todo items.")
+
+
+class SearchAndTodoToolSet:
+    """Glob, ripgrep-backed Grep, and TodoWrite tools (FR-02)."""
+
+    def __init__(self, workspace_root: Path) -> None:
+        self.workspace_root = workspace_root.resolve()
+        self._todos: list[TodoItem] = []
+
+    def _resolve_dir(self, raw_path: Optional[str]) -> Path:
+        if not raw_path:
+            return self.workspace_root
+        p = Path(raw_path)
+        return p.resolve() if p.is_absolute() else (self.workspace_root / p).resolve()
+
+    def _is_ignored(self, path: Path) -> bool:
+        try:
+            rel_parts = path.relative_to(self.workspace_root).parts
+        except ValueError:
+            rel_parts = path.parts
+        return any(part in DEFAULT_IGNORES for part in rel_parts)
+
+    def glob(self, params: GlobInput) -> ToolResult:
+        base = self._resolve_dir(params.path)
+        if not base.exists():
+            return ToolResult(
+                ok=False,
+                error_code="PATH_NOT_FOUND",
+                error_message=f"Directory not found: {params.path}",
+                next_action="Check the directory path and try again.",
+            )
+
+        matches = []
+        for p in sorted(base.glob(params.pattern)):
+            if p.is_file() and not self._is_ignored(p):
+                rel = str(p.relative_to(self.workspace_root)).replace("\\", "/")
+                matches.append(rel)
+
+        return ToolResult(ok=True, output={"count": len(matches), "files": matches})
+
+    def grep(self, params: GrepInput) -> ToolResult:
+        target = self._resolve_dir(params.path)
+        if not target.exists():
+            return ToolResult(
+                ok=False,
+                error_code="PATH_NOT_FOUND",
+                error_message=f"Path not found: {params.path}",
+                next_action="Verify the path using Glob before running Grep.",
+            )
+
+        # Validate regex upfront so we return a clean structured error
+        flags = 0 if params.case_sensitive else re.IGNORECASE
+        try:
+            compiled = re.compile(params.pattern, flags)
+        except re.error as e:
+            return ToolResult(
+                ok=False,
+                error_code="INVALID_REGEX",
+                error_message=f"Invalid regular expression '{params.pattern}': {e}",
+                next_action="Fix the regex syntax and retry Grep.",
+            )
+
+        rg_bin = shutil.which("rg")
+        if rg_bin:
+            return self._grep_with_ripgrep(rg_bin, target, params)
+        return self._grep_with_python(target, compiled, params)
+
+    def _grep_with_ripgrep(self, rg_bin: str, target: Path, params: GrepInput) -> ToolResult:
+        cmd = [rg_bin, "--line-number", "--no-heading", "--color", "never"]
+        if not params.case_sensitive:
+            cmd.append("--ignore-case")
+        if params.glob:
+            cmd.extend(["--glob", params.glob])
+        cmd.extend(["--", params.pattern, str(target)])
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if proc.returncode not in (0, 1):
+            return ToolResult(
+                ok=False,
+                error_code="GREP_EXECUTION_ERROR",
+                error_message=proc.stderr.strip() or "ripgrep failed.",
+                next_action="Check the pattern or path and retry.",
+            )
+
+        matches = []
+        for line in proc.stdout.splitlines()[: params.max_results]:
+            matches.append(line)
+
+        return ToolResult(
+            ok=True,
+            output={"engine": "ripgrep", "count": len(matches), "matches": matches},
+        )
+
+    def _grep_with_python(self, target: Path, compiled: re.Pattern, params: GrepInput) -> ToolResult:
+        files = [target] if target.is_file() else sorted(target.rglob(params.glob or "*"))
+        matches = []
+
+        for file_path in files:
+            if not file_path.is_file() or self._is_ignored(file_path):
+                continue
+            try:
+                text = file_path.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+
+            rel = str(file_path.relative_to(self.workspace_root)).replace("\\", "/")
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                if compiled.search(line):
+                    matches.append(f"{rel}:{lineno}:{line}")
+                    if len(matches) >= params.max_results:
+                        return ToolResult(
+                            ok=True,
+                            output={"engine": "python", "count": len(matches), "matches": matches, "truncated": True},
+                        )
+
+        return ToolResult(
+            ok=True,
+            output={"engine": "python", "count": len(matches), "matches": matches, "truncated": False},
+        )
+
+    def todo_write(self, params: TodoWriteInput) -> ToolResult:
+        self._todos = list(params.todos)
+        return ToolResult(
+            ok=True,
+            output={"count": len(self._todos), "todos": [t.model_dump() for t in self._todos]},
+        )
+
+    def get_todos(self) -> list[TodoItem]:
+        return list(self._todos)

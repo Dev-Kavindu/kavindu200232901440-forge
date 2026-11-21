@@ -1,0 +1,57 @@
+from pathlib import Path
+from forge.state.checkpoints import CheckpointManager
+
+
+def test_checkpoint_and_rewind_restores_files_and_conversation(tmp_path: Path):
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    store = tmp_path / "sessions"
+
+    file_a = workspace / "app.py"
+    file_a.write_text("version = 1\n", encoding="utf-8")
+
+    mgr = CheckpointManager(workspace, session_id="sess_01", store_root=store)
+
+    # Turn 1: app.py is at version 1
+    msgs_t1 = [{"role": "user", "content": "Start"}]
+    mgr.save_checkpoint(turn=1, messages=msgs_t1, touched_files=["app.py"])
+
+    # Turn 2: app.py modified to version 2, new file extra.py created
+    file_a.write_text("version = 2\n", encoding="utf-8")
+    file_b = workspace / "extra.py"
+    file_b.write_text("extra = True\n", encoding="utf-8")
+    msgs_t2 = [*msgs_t1, {"role": "assistant", "content": "Updated app.py and added extra.py"}]
+    mgr.save_checkpoint(turn=2, messages=msgs_t2, touched_files=["app.py", "extra.py"])
+
+    # Rewind to Turn 1
+    restored = mgr.rewind(target_turn=1)
+
+    assert restored.current_turn == 1
+    assert restored.messages == msgs_t1
+    assert file_a.read_text(encoding="utf-8") == "version = 1\n"
+    assert not file_b.exists()
+
+
+def test_crash_safe_resume_after_simulated_kill(tmp_path: Path):
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    store = tmp_path / "sessions"
+
+    (workspace / "main.py").write_text("print('ok')\n", encoding="utf-8")
+
+    mgr = CheckpointManager(workspace, session_id="sess_crash", store_root=store)
+    msgs = [
+        {"role": "user", "content": "Fix bug"},
+        {"role": "assistant", "content": "Fixed main.py"},
+    ]
+    mgr.save_checkpoint(turn=3, messages=msgs, touched_files=["main.py"])
+
+    # Simulate kill -9 by dropping the in-memory manager completely
+    del mgr
+
+    resumed_mgr, state = CheckpointManager.resume(workspace, session_id="sess_crash", store_root=store)
+    assert state.session_id == "sess_crash"
+    assert state.current_turn == 3
+    assert state.messages == msgs
+    assert "main.py" in state.tracked_files
+    assert (workspace / "main.py").read_text(encoding="utf-8") == "print('ok')\n"
