@@ -187,8 +187,10 @@ def test_tui_render_tool_messages(tmp_path: Path):
         ],
     )
     tui.render_result(result)
-    assert "Tool Call" in output.getvalue()
-    assert "Tool Result" in output.getvalue()
+    rendered = output.getvalue()
+    assert "Read(a.py)" in rendered
+    assert "Read: ok" in rendered
+    assert "Done" in rendered
 
 
 def test_tui_banner_cost_rewind_and_run_loop(tmp_path: Path):

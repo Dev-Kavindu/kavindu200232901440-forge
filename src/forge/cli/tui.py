@@ -1,5 +1,6 @@
 import threading
 import os
+import json
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -451,25 +452,64 @@ class ForgeInteractiveTUI:
             return True, None
         return True, stripped
 
+    def _format_tool_call(self, name: str, args: dict[str, Any]) -> str:
+        if "path" in args:
+            return f"{name}({args['path']})"
+        if "command" in args:
+            cmd = str(args["command"]).replace("\n", " ")
+            if len(cmd) > 80:
+                cmd = cmd[:77] + "..."
+            return f"{name}({cmd})"
+        if "pattern" in args:
+            return f"{name}({args['pattern']})"
+        if "todos" in args and isinstance(args["todos"], list):
+            return f"{name}({len(args['todos'])} tasks)"
+        summary = str(args)
+        if len(summary) > 80:
+            summary = summary[:77] + "..."
+        return f"{name}({summary})"
+
+    def _format_tool_result(self, name: str, content: Any) -> tuple[str, str]:
+        raw = str(content)
+        try:
+            data = json.loads(raw) if isinstance(content, str) else content
+        except Exception:
+            data = None
+
+        if isinstance(data, dict) and "ok" in data:
+            ok = bool(data.get("ok"))
+            icon = "[green]✓[/green]" if ok else "[red]✗[/red]"
+            if not ok:
+                err = data.get("error_message") or data.get("error_code") or "failed"
+                return icon, f"{name}: {err}"
+            out = data.get("output") or {}
+            if isinstance(out, dict):
+                if "bytes_written" in out:
+                    return icon, f"{name}: wrote {out.get('path', '')} ({out['bytes_written']} bytes)"
+                if "exit_code" in out:
+                    return icon, f"{name}: exit {out['exit_code']}"
+                if "count" in out:
+                    return icon, f"{name}: {out['count']} items"
+            return icon, f"{name}: ok"
+
+        short = raw.replace("\n", " ")
+        if len(short) > 100:
+            short = short[:97] + "..."
+        return "[green]✓[/green]", f"{name}: {short}"
+
     def render_result(self, result: LoopRunResult) -> None:
         for message in result.messages:
             if message.get("role") == "assistant" and message.get("tool_calls"):
                 for call in message["tool_calls"]:
-                    panel = Panel(
-                        Text(str(call.get("arguments", {}))),
-                        title=f"Tool Call  {call.get('name', 'unknown')}",
-                        border_style="blue",
-                    )
-                    self.console.print(panel)
+                    name = str(call.get("name", "unknown"))
+                    args = call.get("arguments") or {}
+                    label = self._format_tool_call(name, args if isinstance(args, dict) else {})
+                    self.console.print(f"[bold blue]▸[/bold blue] [cyan]{escape(label)}[/cyan]")
             if message.get("role") == "tool":
-                content = message.get("content", "")
-                self.console.print(
-                    Panel(
-                        Text(str(content), overflow="fold"),
-                        title=f"Tool Result  {message.get('name', 'unknown')}",
-                        border_style="green",
-                    )
-                )
+                name = str(message.get("name", "unknown"))
+                icon, summary = self._format_tool_result(name, message.get("content", ""))
+                self.console.print(f"  {icon} [dim]{escape(summary)}[/dim]")
+        self.console.print()
         self.console.print(Markdown(result.final_message or "(no response)"))
 
     def run_loop(self, prompt: str) -> LoopRunResult:
