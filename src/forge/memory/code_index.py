@@ -4,13 +4,27 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
+from pydantic import BaseModel, Field
 import tree_sitter_python as tspython
 from tree_sitter import Language, Parser
+
+from forge.tools.base import ToolResult
 
 PY_LANGUAGE = Language(tspython.language())
 _PY_PARSER = Parser(PY_LANGUAGE)
 
-DEFAULT_IGNORES = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
+DEFAULT_IGNORES = {
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".next",
+    "dist",
+    "build",
+}
 GENERIC_LANGUAGE_SUFFIXES = {".js", ".jsx", ".ts", ".tsx", ".go", ".java", ".rs"}
 
 
@@ -20,6 +34,15 @@ class SymbolLocation:
     kind: str  # "function" | "class" | "reference"
     file: str
     line: int
+
+
+class SymbolSearchInput(BaseModel):
+    query: str = Field(..., min_length=1, description="Symbol name or semantic search query.")
+    mode: Literal["definition", "references", "semantic"] = Field(
+        "definition",
+        description="Search mode: 'definition', 'references', or 'semantic'.",
+    )
+    max_results: int = Field(20, ge=1, le=50)
 
 
 def _tokenize_for_embedding(text: str) -> Counter:
@@ -197,3 +220,39 @@ class CodeIndex:
         scored = [item for item in scored if item[1] > 0.0]
         scored.sort(key=lambda x: x[1], reverse=True)
         return scored[:top_k]
+
+    def search_tool(self, params: SymbolSearchInput) -> ToolResult:
+        """Tool-friendly entry point that incrementally indexes and searches symbols."""
+        self.index_workspace()
+        if params.mode == "semantic":
+            hits = self.semantic_search(params.query, top_k=params.max_results)
+            return ToolResult(
+                ok=True,
+                output={
+                    "mode": "semantic",
+                    "query": params.query,
+                    "results": [{"file": path, "score": round(score, 4)} for path, score in hits],
+                    "count": len(hits),
+                },
+            )
+
+        locs = (
+            self.find_definition(params.query)
+            if params.mode == "definition"
+            else self.find_references(params.query)
+        )
+        truncated = len(locs) > params.max_results
+        sliced = locs[: params.max_results]
+        payload = {
+            "mode": params.mode,
+            "query": params.query,
+            "results": [
+                {"name": loc.name, "kind": loc.kind, "file": loc.file, "line": loc.line}
+                for loc in sliced
+            ],
+            "count": len(sliced),
+            "truncated": truncated,
+        }
+        if truncated:
+            payload["total_matches"] = len(locs)
+        return ToolResult(ok=True, output=payload)

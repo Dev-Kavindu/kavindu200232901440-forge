@@ -6,7 +6,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 from .shell_ast import detect_shell, extract_shell_commands
 
-READ_ONLY_TOOLS = {"Read", "Glob", "Grep", "WebFetch", "TodoWrite"}
+READ_ONLY_TOOLS = {"Read", "Glob", "Grep", "WebFetch", "TodoWrite", "SymbolSearch"}
 EDIT_TOOLS = {"Write", "Edit", "MultiEdit"}
 SAFE_ENV_TEMPLATES = {".env.example", ".env.sample", ".env.template"}
 

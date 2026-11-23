@@ -2,6 +2,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 from pydantic import BaseModel, Field
+from forge.context.engine import ToolOutputStore
 from forge.tools.bash_tool import PersistentBashTool
 from forge.tools.registry import ToolCallRequest, ToolRegistry
 
@@ -49,12 +50,14 @@ class AgenticLoop:
         limits: Optional[LoopLimits] = None,
         bash_tool: Optional[PersistentBashTool] = None,
         approval_callback: Optional[Callable[[str, str, str], bool]] = None,
+        output_store: Optional[ToolOutputStore] = None,
     ) -> None:
         self.model_fn = model_fn
         self.registry = registry
         self.limits = limits or LoopLimits()
         self.bash_tool = bash_tool
         self.approval_callback = approval_callback
+        self.output_store = output_store
 
     def _cleanup_on_interrupt(self) -> None:
         if self.bash_tool is not None:
@@ -214,12 +217,17 @@ class AgenticLoop:
                     path_arg = tc.arguments.get("path")
                     if isinstance(path_arg, str) and path_arg and path_arg not in touched_files:
                         touched_files.append(path_arg)
+                raw_content = res.model_dump_json()
+                if self.output_store is not None:
+                    content_for_llm, _ = self.output_store.process_output(raw_content)
+                else:
+                    content_for_llm = raw_content
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc.call_id,
                         "name": tc.tool_name,
-                        "content": res.model_dump_json(),
+                        "content": content_for_llm,
                     }
                 )
 

@@ -10,7 +10,7 @@ from forge.context.engine import ContextEngine, ToolOutputStore
 from forge.context.engine import CompactionState
 from forge.config_store import GlobalConfigStore
 from forge.mcp.mcp_bridge import MCPServer
-from forge.memory.code_index import CodeIndex
+from forge.memory.code_index import CodeIndex, SymbolSearchInput
 from forge.memory.forge_md import ForgeMemoryManager
 from forge.orchestrator.loop import AgenticLoop, LoopLimits, LoopRunResult, ModelCallable, ModelTurnResponse
 from forge.orchestrator.model_router import CostMeter, ModelRouter, ProviderConfig
@@ -136,6 +136,13 @@ class ForgeRuntime:
         self.context = ContextEngine(output_store=ToolOutputStore(store_dir=self.workspace_root / ".forge" / "artifacts"))
         self.memory = ForgeMemoryManager(self.repo_root)
         self.code_index = CodeIndex(self.workspace_root)
+        self.registry.register(
+            "SymbolSearch",
+            "Find function/class definitions, references, or semantically relevant files.",
+            SymbolSearchInput,
+            self.code_index.search_tool,
+            lambda p: p.query,
+        )
         self.worktrees = GitWorktreeManager(self.repo_root)
         self.checkpoints = CheckpointManager(self.repo_root, session_id=self.session_id)
         self.transcript = TranscriptRecorder(
@@ -598,6 +605,7 @@ class ForgeRuntime:
             limits=limits,
             bash_tool=self.bash,
             approval_callback=self.approval_callback,
+            output_store=self.context.output_store,
         )
 
     def resume(self, session_id: str) -> tuple[CheckpointManager, SessionState]:
@@ -626,7 +634,7 @@ class ForgeRuntime:
         self.checkpoints.save_checkpoint(
             turn=max(1, result.turns_used),
             messages=result.messages,
-            touched_files=[],
+            touched_files=result.touched_files,
         )
         self.transcript.record("loop_result", {
             "status": result.status,
