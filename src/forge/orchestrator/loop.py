@@ -5,6 +5,8 @@ from pydantic import BaseModel, Field
 from forge.tools.bash_tool import PersistentBashTool
 from forge.tools.registry import ToolCallRequest, ToolRegistry
 
+MUTATING_FILE_TOOLS = {"Write", "Edit", "MultiEdit"}
+
 
 class LoopLimits(BaseModel):
     max_turns: int = Field(35, ge=1)
@@ -30,6 +32,7 @@ class LoopRunResult:
     total_cost_usd: float
     stop_reason: Optional[str] = None
     messages: list[dict[str, Any]] = field(default_factory=list)
+    touched_files: list[str] = field(default_factory=list)
 
 
 # Model callable signature: (messages, tool_schemas) -> ModelTurnResponse
@@ -57,6 +60,21 @@ class AgenticLoop:
         if self.bash_tool is not None:
             self.bash_tool.stop_all_jobs()
 
+    @staticmethod
+    def _format_handoff_message(
+        base_reason: str,
+        turns: int,
+        total_tokens: int,
+        touched_files: list[str],
+    ) -> str:
+        files_summary = ", ".join(touched_files) if touched_files else "none"
+        return (
+            f"{base_reason}\n"
+            f"Handoff summary: {turns} turn(s), {total_tokens} tokens used. "
+            f"Modified files: {files_summary}. "
+            "Use --resume <session_id> to continue from this checkpoint."
+        )
+
     def run(
         self,
         user_goal: str,
@@ -79,6 +97,7 @@ class AgenticLoop:
         turns = 0
         total_tokens = 0
         total_cost = 0.0
+        touched_files: list[str] = []
 
         while turns < self.limits.max_turns:
             if cancel_event and cancel_event.is_set():
@@ -91,6 +110,7 @@ class AgenticLoop:
                     total_cost_usd=total_cost,
                     stop_reason="USER_INTERRUPT",
                     messages=messages,
+                    touched_files=touched_files,
                 )
 
             turns += 1
@@ -105,6 +125,7 @@ class AgenticLoop:
                     total_cost_usd=total_cost,
                     stop_reason="RUNTIME_ERROR",
                     messages=messages,
+                    touched_files=touched_files,
                 )
 
             total_tokens += response.input_tokens + response.output_tokens
@@ -113,23 +134,35 @@ class AgenticLoop:
             if total_tokens > self.limits.max_tokens:
                 return LoopRunResult(
                     status="limit_reached",
-                    final_message="Stopped: token budget exceeded.",
+                    final_message=self._format_handoff_message(
+                        "Stopped: token budget exceeded.",
+                        turns,
+                        total_tokens,
+                        touched_files,
+                    ),
                     turns_used=turns,
                     total_tokens=total_tokens,
                     total_cost_usd=total_cost,
                     stop_reason="MAX_TOKENS_EXCEEDED",
                     messages=messages,
+                    touched_files=touched_files,
                 )
 
             if total_cost > self.limits.max_cost_usd:
                 return LoopRunResult(
                     status="limit_reached",
-                    final_message="Stopped: dollar budget exceeded.",
+                    final_message=self._format_handoff_message(
+                        "Stopped: dollar budget exceeded.",
+                        turns,
+                        total_tokens,
+                        touched_files,
+                    ),
                     turns_used=turns,
                     total_tokens=total_tokens,
                     total_cost_usd=total_cost,
                     stop_reason="MAX_COST_EXCEEDED",
                     messages=messages,
+                    touched_files=touched_files,
                 )
 
             messages.append(
@@ -152,6 +185,7 @@ class AgenticLoop:
                     total_tokens=total_tokens,
                     total_cost_usd=total_cost,
                     messages=messages,
+                    touched_files=touched_files,
                 )
 
             if cancel_event and cancel_event.is_set():
@@ -164,6 +198,7 @@ class AgenticLoop:
                     total_cost_usd=total_cost,
                     stop_reason="USER_INTERRUPT",
                     messages=messages,
+                    touched_files=touched_files,
                 )
 
             # Execute all tool calls in this turn in parallel
@@ -175,6 +210,10 @@ class AgenticLoop:
 
             for tc in response.tool_calls:
                 res = results[tc.call_id]
+                if res.ok and tc.tool_name in MUTATING_FILE_TOOLS:
+                    path_arg = tc.arguments.get("path")
+                    if isinstance(path_arg, str) and path_arg and path_arg not in touched_files:
+                        touched_files.append(path_arg)
                 messages.append(
                     {
                         "role": "tool",
@@ -186,10 +225,16 @@ class AgenticLoop:
 
         return LoopRunResult(
             status="limit_reached",
-            final_message="Stopped: maximum turn limit reached.",
+            final_message=self._format_handoff_message(
+                "Stopped: maximum turn limit reached.",
+                turns,
+                total_tokens,
+                touched_files,
+            ),
             turns_used=turns,
             total_tokens=total_tokens,
             total_cost_usd=total_cost,
             stop_reason="MAX_TURNS_EXCEEDED",
             messages=messages,
+            touched_files=touched_files,
         )

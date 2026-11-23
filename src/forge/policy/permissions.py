@@ -8,6 +8,7 @@ from .shell_ast import detect_shell, extract_shell_commands
 
 READ_ONLY_TOOLS = {"Read", "Glob", "Grep", "WebFetch", "TodoWrite"}
 EDIT_TOOLS = {"Write", "Edit", "MultiEdit"}
+SAFE_ENV_TEMPLATES = {".env.example", ".env.sample", ".env.template"}
 
 
 class PermissionMode(str, Enum):
@@ -44,12 +45,24 @@ def is_inside_container() -> bool:
     return False
 
 
+def _is_sensitive_file(target: str) -> bool:
+    """Detect secret/credential files that should require explicit approval on edit."""
+    name = Path(target.replace("\\", "/")).name.lower()
+    if name in SAFE_ENV_TEMPLATES:
+        return False
+    if name == ".env" or name.startswith(".env."):
+        return True
+    if name.endswith((".pem", ".key")):
+        return True
+    return False
+
+
 def _match_pattern(rule: str, tool_name: str, target: str) -> bool:
     """
     Match rule patterns like:
-      - 'Bash(git push:*)'
-      - 'Edit(src/**)'
-      - 'Bash' (matches any Bash call)
+- 'Bash(git push:*)'
+- 'Edit(src/**)'
+- 'Bash' (matches any Bash call)
     """
     if "(" not in rule:
         return rule == tool_name
@@ -131,6 +144,11 @@ class PermissionEngine:
             return PolicyDecision(decision=Decision.ALLOW, reason="Read-only tool allowed by default.")
 
         if self.mode == PermissionMode.ACCEPT_EDITS and tool_name in EDIT_TOOLS:
+            if _is_sensitive_file(target):
+                return PolicyDecision(
+                    decision=Decision.ASK,
+                    reason=f"Sensitive file '{target}' requires explicit approval even in accept-edits mode.",
+                )
             return PolicyDecision(decision=Decision.ALLOW, reason="File edit allowed in accept-edits mode.")
 
         return PolicyDecision(
