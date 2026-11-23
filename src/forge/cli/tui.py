@@ -24,6 +24,9 @@ def _masked_prompt(session: Any, message: str) -> str:
         return session.prompt(message, is_password=True).strip()
     except TypeError:
         return session.prompt(message).strip()
+    finally:
+        if hasattr(session, "is_password"):
+            session.is_password = False
 
 
 def run_onboarding_wizard(

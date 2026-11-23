@@ -7,8 +7,8 @@ from forge.tools.registry import ToolCallRequest, ToolRegistry
 
 
 class LoopLimits(BaseModel):
-    max_turns: int = Field(20, ge=1)
-    max_tokens: int = Field(200_000, ge=1)
+    max_turns: int = Field(35, ge=1)
+    max_tokens: int = Field(500_000, ge=1)
     max_cost_usd: float = Field(1.0, gt=0.0)
 
 
