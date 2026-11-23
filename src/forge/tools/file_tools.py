@@ -1,3 +1,4 @@
+import hashlib
 from pathlib import Path
 from typing import Optional
 from pydantic import BaseModel, Field
@@ -8,6 +9,7 @@ class ReadInput(BaseModel):
     path: str = Field(..., description="Path to the file to read.")
     start_line: Optional[int] = Field(None, ge=1, description="1-based start line (inclusive).")
     end_line: Optional[int] = Field(None, ge=1, description="1-based end line (inclusive).")
+    force_refresh: bool = Field(False, description="Force re-reading full content even if unchanged since last read.")
 
 
 class WriteInput(BaseModel):
@@ -37,6 +39,12 @@ class FileToolSet:
     def __init__(self, workspace_root: Path, tracker: Optional[StaleWriteTracker] = None) -> None:
         self.workspace_root = workspace_root.resolve()
         self.tracker = tracker or StaleWriteTracker()
+        self._read_cache: dict[tuple[Path, Optional[int], Optional[int]], str] = {}
+
+    def _invalidate_read_cache(self, path: Path) -> None:
+        stale_keys = [key for key in self._read_cache if key[0] == path]
+        for key in stale_keys:
+            del self._read_cache[key]
 
     def _resolve_path(self, raw_path: str) -> Path:
         p = Path(raw_path)
@@ -72,6 +80,24 @@ class FileToolSet:
         self.tracker.record_read(path)
         lines = text.splitlines()
 
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+        cache_key = (path, params.start_line, params.end_line)
+        if not params.force_refresh and self._read_cache.get(cache_key) == digest:
+            return ToolResult(
+                ok=True,
+                output={
+                    "path": params.path,
+                    "total_lines": len(lines),
+                    "cached": True,
+                    "content": (
+                        f"[Cached] '{params.path}' is unchanged since last read (sha256:{digest}). "
+                        "Refer to the earlier read in context, or pass force_refresh=true to re-read."
+                    ),
+                },
+            )
+
+        self._read_cache[cache_key] = digest
+
         start = (params.start_line - 1) if params.start_line else 0
         end = params.end_line if params.end_line else len(lines)
         selected = lines[start:end]
@@ -98,6 +124,7 @@ class FileToolSet:
 
         atomic_write_text(path, params.content)
         self.tracker.record_read(path)
+        self._invalidate_read_cache(path)
         return ToolResult(
             ok=True,
             output={"path": params.path, "bytes_written": len(params.content.encode("utf-8"))},
@@ -133,6 +160,7 @@ class FileToolSet:
         updated = content.replace(params.old_string, params.new_string, 1)
         atomic_write_text(path, updated)
         self.tracker.record_read(path)
+        self._invalidate_read_cache(path)
         return ToolResult(ok=True, output={"path": params.path, "replacements": 1})
 
     def multi_edit(self, params: MultiEditInput) -> ToolResult:
@@ -166,4 +194,5 @@ class FileToolSet:
 
         atomic_write_text(path, working)
         self.tracker.record_read(path)
+        self._invalidate_read_cache(path)
         return ToolResult(ok=True, output={"path": params.path, "edits_applied": len(params.edits)})

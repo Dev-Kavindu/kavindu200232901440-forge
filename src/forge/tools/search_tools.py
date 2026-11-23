@@ -11,7 +11,10 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 from .base import ToolResult
 
-DEFAULT_IGNORES = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
+DEFAULT_IGNORES = {
+    ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache",
+    ".next", "dist", "build",
+}
 
 
 class GlobInput(BaseModel):
@@ -24,7 +27,7 @@ class GrepInput(BaseModel):
     path: Optional[str] = Field(None, description="Optional file or subdirectory to search within.")
     glob: Optional[str] = Field(None, description="Optional file filter glob (e.g., '*.py').")
     case_sensitive: bool = Field(True, description="Whether the regex search is case-sensitive.")
-    max_results: int = Field(100, ge=1, le=500, description="Maximum number of matching lines to return.")
+    max_results: int = Field(20, ge=1, le=500, description="Maximum number of matching lines to return.")
 
 
 class TodoItem(BaseModel):
@@ -152,14 +155,24 @@ class SearchAndTodoToolSet:
                 next_action="Check the pattern or path and retry.",
             )
 
-        matches = []
-        for line in proc.stdout.splitlines()[: params.max_results]:
-            matches.append(line)
+        all_lines = proc.stdout.splitlines()
+        truncated = len(all_lines) > params.max_results
+        matches = all_lines[: params.max_results]
 
-        return ToolResult(
-            ok=True,
-            output={"engine": "ripgrep", "count": len(matches), "matches": matches},
-        )
+        output: dict = {
+            "engine": "ripgrep",
+            "count": len(matches),
+            "matches": matches,
+            "truncated": truncated,
+        }
+        if truncated:
+            output["total_matches"] = len(all_lines)
+            output["note"] = (
+                f"Showing {len(matches)} of {len(all_lines)} matches. "
+                "Narrow your pattern or path to see more."
+            )
+
+        return ToolResult(ok=True, output=output)
 
     def _grep_with_python(self, target: Path, compiled: re.Pattern, params: GrepInput) -> ToolResult:
         files = [target] if target.is_file() else sorted(target.rglob(params.glob or "*"))
@@ -180,7 +193,16 @@ class SearchAndTodoToolSet:
                     if len(matches) >= params.max_results:
                         return ToolResult(
                             ok=True,
-                            output={"engine": "python", "count": len(matches), "matches": matches, "truncated": True},
+                            output={
+                                "engine": "python",
+                                "count": len(matches),
+                                "matches": matches,
+                                "truncated": True,
+                                "note": (
+                                    f"Truncated at {params.max_results} matches. "
+                                    "Narrow your pattern or path to see more."
+                                ),
+                            },
                         )
 
         return ToolResult(

@@ -1,4 +1,6 @@
+import json
 import os
+import sys
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -31,6 +33,7 @@ from forge.tools.file_tools import (
 )
 from forge.tools.registry import ToolRegistry
 from forge.tools.search_tools import (
+    DEFAULT_IGNORES,
     GlobInput,
     GrepInput,
     SearchAndTodoToolSet,
@@ -503,11 +506,73 @@ class ForgeRuntime:
             available["dry-run"] = ["offline"]
         return available
 
+    def _build_static_system_prompt(self) -> str:
+        lines = [
+            "You are FORGE, an autonomous software engineering agent.",
+            "Efficiency rules: Batch independent Read calls in a single turn. Do not re-read unchanged files or run redundant ls/dir/Glob commands when paths are already listed below.",
+        ]
+
+        # 1. OS / Shell awareness
+        if sys.platform == "win32":
+            lines.append(
+                "Environment: Windows (PowerShell/cmd). Avoid POSIX-only flags (e.g., `ls -F`) and prefer PowerShell-safe command chaining (`; if ($?) { ... }`)."
+            )
+        else:
+            lines.append(f"Environment: {sys.platform} (POSIX shell).")
+
+        # 2. Stack guardrails (package.json / pyproject.toml)
+        pkg_path = self.workspace_root / "package.json"
+        if pkg_path.is_file():
+            try:
+                pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+                deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
+                stack_notes: list[str] = []
+                if "next" in deps:
+                    stack_notes.append(
+                        f"Next.js ({deps['next']}): For Server Actions in forms, put '\"use server\"' at top of action files and pass FormData/hidden inputs instead of .bind() into Client Components."
+                    )
+                if "tailwindcss" in deps:
+                    tw = str(deps["tailwindcss"])
+                    if "4" in tw:
+                        stack_notes.append(
+                            f"Tailwind CSS v4 ({tw}): Ensure `@tailwindcss/postcss` is configured in postcss.config and `@import \"tailwindcss\";` is in globals.css."
+                        )
+                if stack_notes:
+                    lines.append("Stack guardrails:\n- " + "\n- ".join(stack_notes))
+            except (OSError, json.JSONDecodeError):
+                pass
+        elif (self.workspace_root / "pyproject.toml").is_file():
+            lines.append("Stack: Python project (prefer `uv run pytest` if uv is used).")
+
+        # 3. Compact Repo Map (max 45 files, ignoring build/cache/secret dirs)
+        repo_files: list[str] = []
+        ignore_names = DEFAULT_IGNORES | {".forge"}
+        try:
+            for root, dirs, files in os.walk(self.workspace_root):
+                dirs[:] = sorted(d for d in dirs if d not in ignore_names)
+                for fname in sorted(files):
+                    if fname.startswith(".env"):
+                        continue
+                    rel = Path(root, fname).relative_to(self.workspace_root).as_posix()
+                    repo_files.append(rel)
+                    if len(repo_files) >= 45:
+                        break
+                if len(repo_files) >= 45:
+                    break
+        except OSError:
+            pass
+
+        if repo_files:
+            suffix = "\n... (truncated)" if len(repo_files) >= 45 else ""
+            lines.append("Workspace files:\n" + "\n".join(repo_files) + suffix)
+
+        return "\n\n".join(lines)
+
     def build_model_callable(self) -> ModelCallable:
         def model_callable(messages: list[dict[str, Any]], tool_schemas: list[dict[str, Any]]) -> ModelTurnResponse:
             memory_context = self.memory.load_hierarchy()
             cache_messages = self.context.build_cache_friendly_messages(
-                static_system_prompt="You are FORGE, an autonomous software engineering agent.",
+                static_system_prompt=self._build_static_system_prompt(),
                 tool_schemas=tool_schemas,
                 memory_context=memory_context,
                 conversation_messages=messages,

@@ -265,13 +265,14 @@ class ModelRouter:
                 wait = max(0.0, self.min_request_interval_sec - elapsed)
             else:
                 wait = 0.0
-            if wait > 0.0:
-                if self.status_callback:
-                    self.status_callback(
-                        f"Pacing {cfg.model} — waiting {wait:.1f}s"
-                    )
-                self.sleep_fn(wait)
-                now = self.clock()
+        if wait > 0.0:
+            if self.status_callback:
+                self.status_callback(
+                    f"Pacing {cfg.model} — waiting {wait:.1f}s"
+                )
+            self.sleep_fn(wait)
+            now = self.clock()
+        with self._balancer_lock:
             self._model_last_request[cfg.model] = now
         return True
 
@@ -330,6 +331,7 @@ class ModelRouter:
                     return provider_name, resp
 
                 except ProviderError as err:
+                    self.cost_meter.rollback_reservation(reservation_id, estimated_cost)
                     last_error = err
                     if provider_name == "gemini" and cfg.model in GEMINI_FREE_TIER_MODELS and err.status_code == 429:
                         old_model = cfg.model
@@ -368,6 +370,5 @@ class ModelRouter:
                         self.sleep_fn(delay)
                         continue
                     break
-            self.cost_meter.rollback_reservation(reservation_id, estimated_cost)
 
         raise RuntimeError(f"All providers failed for role '{role}'. Last error: {last_error}")
