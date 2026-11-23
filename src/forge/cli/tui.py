@@ -1,22 +1,24 @@
-import threading
-import os
+import difflib
 import json
+import os
+import threading
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from prompt_toolkit import PromptSession
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.panel import Panel
+from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
-from rich.markup import escape
 
 from forge.cli.commands_and_skills import SlashCommandManager
+from forge.config_store import GlobalConfigStore
 from forge.orchestrator.loop import LoopRunResult
 from forge.policy.permissions import PermissionMode
 from forge.runtime import ForgeRuntime
-from forge.config_store import GlobalConfigStore
 
 
 def _masked_prompt(session: Any, message: str) -> str:
@@ -194,15 +196,29 @@ class ForgeInteractiveTUI:
     def show_banner(self) -> None:
         provider, model = self.active_provider_and_model()
         mode = self.runtime.permissions.mode.value.upper()
+        title_line = Text()
+        title_line.append("◆ FORGE", style="bold bright_cyan")
+        title_line.append(f"  v{self.version}", style="dim")
+        title_line.append("   •   ", style="dim")
+        title_line.append(f"{provider}:{model}", style="bold green")
+        title_line.append("   •   ", style="dim")
+        mode_style = "bold magenta" if mode == "PLAN" else "bold yellow" if mode == "ASK" else "bold cyan"
+        title_line.append(f"Mode: {mode}", style=mode_style)
+
         banner = Table.grid(padding=(0, 1))
         banner.add_column()
-        banner.add_row(Text("FORGE", style="bold cyan"))
+        banner.add_row(title_line)
         banner.add_row(
-            f"Version {self.version}  |  Workspace: {self.runtime.workspace_root}  "
-            f"|  Provider: {provider}  |  Model: {model}  |  Permission: {mode}"
+            Text(
+                f"Version {self.version}  |  Workspace: {self.runtime.workspace_root}  "
+                f"|  Provider: {provider}  |  Model: {model}  |  Permission: {mode}",
+                style="dim",
+            )
         )
-        self.console.print(Panel(banner, title="Interactive Engineering Session", border_style="cyan"))
-        self.console.print("FORGE CLI ready. Type /help for commands or enter a coding goal.")
+        self.console.print(
+            Panel(banner, title="[bold cyan]Interactive Engineering Session[/bold cyan]", border_style="cyan")
+        )
+        self.console.print("[dim]FORGE CLI ready. Type /help for commands or enter a coding goal.[/dim]")
 
     def approval_callback(self, tool_name: str, target: str, reason: str) -> bool:
         key = (tool_name, target)
@@ -211,6 +227,15 @@ class ForgeInteractiveTUI:
         if self._active_status is not None:
             self._active_status.stop()
         try:
+            if reason:
+                self.console.print(
+                    Panel(
+                        f"[bold]{escape(tool_name)}[/bold] → [cyan]{escape(target)}[/cyan]\n"
+                        f"[dim]{escape(reason)}[/dim]",
+                        title="[bold yellow]Approval Required[/bold yellow]",
+                        border_style="yellow",
+                    )
+                )
             answer = self.prompt.prompt(
                 f"[y/n/a] Allow {tool_name}({target})? "
             ).strip().lower()
@@ -456,6 +481,9 @@ class ForgeInteractiveTUI:
         return True, stripped
 
     def _format_tool_call(self, name: str, args: dict[str, Any]) -> str:
+        if name == "SymbolSearch" and "query" in args:
+            mode = args.get("mode", "definition")
+            return f"SymbolSearch({mode}: {args['query']})"
         if "path" in args:
             return f"{name}({args['path']})"
         if "command" in args:
@@ -472,8 +500,61 @@ class ForgeInteractiveTUI:
             summary = summary[:77] + "..."
         return f"{name}({summary})"
 
+    def _render_diff_preview(self, name: str, args: dict[str, Any]) -> None:
+        """Render a compact colorized unified diff for Edit and MultiEdit tool calls."""
+        pairs: list[tuple[str, str]] = []
+        if name == "Edit" and "old_text" in args and "new_text" in args:
+            pairs.append((str(args["old_text"]), str(args["new_text"])))
+        elif name == "Edit" and "old_string" in args and "new_string" in args:
+            pairs.append((str(args["old_string"]), str(args["new_string"])))
+        elif name == "MultiEdit" and isinstance(args.get("edits"), list):
+            for item in args["edits"][:5]:
+                if isinstance(item, dict):
+                    old_val = item.get("old_text", item.get("old_string"))
+                    new_val = item.get("new_text", item.get("new_string"))
+                    if old_val is not None and new_val is not None:
+                        pairs.append((str(old_val), str(new_val)))
+
+        if not pairs:
+            return
+
+        diff_text = Text()
+        rendered_lines = 0
+        for old_str, new_str in pairs:
+            diff_lines = list(
+                difflib.unified_diff(
+                    old_str.splitlines(),
+                    new_str.splitlines(),
+                    lineterm="",
+                    n=1,
+                )
+            )
+            for line in diff_lines:
+                if line.startswith(("---", "+++")):
+                    continue
+                if rendered_lines >= 20:
+                    diff_text.append("... (diff truncated)\n", style="dim")
+                    break
+                if line.startswith("+"):
+                    diff_text.append(line + "\n", style="green")
+                elif line.startswith("-"):
+                    diff_text.append(line + "\n", style="red")
+                elif line.startswith("@@"):
+                    diff_text.append(line + "\n", style="cyan")
+                else:
+                    diff_text.append(line + "\n", style="dim")
+                rendered_lines += 1
+
+        if diff_text.plain.strip():
+            path = str(args.get("path", name))
+            self.console.print(
+                Panel(diff_text, title=f"[dim]Diff: {escape(path)}[/dim]", border_style="dim")
+            )
+
     def _format_tool_result(self, name: str, content: Any) -> tuple[str, str]:
         raw = str(content)
+        if "OUTPUT TRUNCATED" in raw and "artifact_id=" in raw:
+            return "[green]✓[/green]", f"{name}: large output offloaded to artifact store"
         try:
             data = json.loads(raw) if isinstance(content, str) else content
         except Exception:
@@ -487,6 +568,8 @@ class ForgeInteractiveTUI:
                 return icon, f"{name}: {err}"
             out = data.get("output") or {}
             if isinstance(out, dict):
+                if out.get("unchanged"):
+                    return icon, f"{name}: cached (unchanged)"
                 if "bytes_written" in out:
                     return icon, f"{name}: wrote {out.get('path', '')} ({out['bytes_written']} bytes)"
                 if "exit_code" in out:
@@ -500,20 +583,38 @@ class ForgeInteractiveTUI:
             short = short[:97] + "..."
         return "[green]✓[/green]", f"{name}: {short}"
 
-    def render_result(self, result: LoopRunResult) -> None:
-        for message in result.messages:
+    def render_result(self, result: LoopRunResult, start_index: int = 0) -> None:
+        new_messages = result.messages[start_index:] if start_index > 0 else result.messages
+        for message in new_messages:
             if message.get("role") == "assistant" and message.get("tool_calls"):
                 for call in message["tool_calls"]:
                     name = str(call.get("name", "unknown"))
                     args = call.get("arguments") or {}
-                    label = self._format_tool_call(name, args if isinstance(args, dict) else {})
+                    safe_args = args if isinstance(args, dict) else {}
+                    label = self._format_tool_call(name, safe_args)
                     self.console.print(f"[bold blue]▸[/bold blue] [cyan]{escape(label)}[/cyan]")
+                    if name in ("Edit", "MultiEdit"):
+                        self._render_diff_preview(name, safe_args)
             if message.get("role") == "tool":
                 name = str(message.get("name", "unknown"))
                 icon, summary = self._format_tool_result(name, message.get("content", ""))
                 self.console.print(f"  {icon} [dim]{escape(summary)}[/dim]")
+
         self.console.print()
         self.console.print(Markdown(result.final_message or "(no response)"))
+
+        # Compact Turn Telemetry Footer
+        parts = [
+            f"{result.turns_used} turn{'s' if result.turns_used != 1 else ''}",
+            f"{result.total_tokens:,} tokens",
+            f"${result.total_cost_usd:.4f}",
+        ]
+        if result.touched_files:
+            files_str = ", ".join(result.touched_files[:3])
+            if len(result.touched_files) > 3:
+                files_str += f" (+{len(result.touched_files) - 3})"
+            parts.append(f"modified: {files_str}")
+        self.console.print(Rule(title=f"[dim]{' · '.join(parts)}[/dim]", style="dim"))
 
     def run_loop(self, prompt: str) -> LoopRunResult:
         loop = self.runtime.create_loop()
@@ -550,9 +651,10 @@ class ForgeInteractiveTUI:
             if prompt_to_submit is None:
                 continue
             try:
+                prev_len = len(self.messages)
                 result = self.run_loop(prompt_to_submit)
                 self.messages = [dict(message) for message in result.messages]
-                self.render_result(result)
+                self.render_result(result, start_index=prev_len)
                 if result.status == "limit_reached":
                     self.console.print(f"[yellow]{result.stop_reason}: {result.final_message}[/yellow]")
                 elif result.status == "interrupted":
