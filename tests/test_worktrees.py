@@ -70,6 +70,42 @@ def test_parallel_worktrees_detect_merge_conflict(tmp_path: Path):
     manager.cleanup_worktree(wt2)
 
 
+def test_merge_conflict_preserves_branch_and_worktree(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_temp_repo(repo)
+    manager = GitWorktreeManager(repo, worktrees_base=tmp_path / "wts")
+    first = manager.create_worktree("run-first")
+    second = manager.create_worktree("run-second")
+
+    (first.path / "shared.txt").write_text("first change\n", encoding="utf-8")
+    (second.path / "shared.txt").write_text("second change\n", encoding="utf-8")
+    assert manager.commit_worktree(first, "First change")
+    assert manager.commit_worktree(second, "Second change")
+    assert manager.merge_worktree(first).ok is True
+
+    conflict = manager.merge_worktree(second)
+
+    assert conflict.ok is False
+    assert conflict.conflicts == ["shared.txt"]
+    assert conflict.details
+    assert (repo / "shared.txt").read_text(encoding="utf-8") == "first change\n"
+    assert second.path.is_dir()
+    assert (second.path / "shared.txt").read_text(encoding="utf-8") == "second change\n"
+    assert manager._active[second.task_id] == second
+    branch = subprocess.run(
+        ["git", "branch", "--list", second.branch_name],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert second.branch_name in branch.stdout
+
+    manager.cleanup_worktree(first)
+    manager.cleanup_worktree(second)
+
+
 def test_merge_operations_are_serialized(tmp_path: Path):
     repo = tmp_path / "repo"
     repo.mkdir()

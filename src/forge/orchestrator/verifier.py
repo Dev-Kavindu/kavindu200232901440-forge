@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
+from forge.sandbox.container import EgressDenied, ExecutionSandbox, SandboxConfig
+
 
 @dataclass
 class VerificationCommand:
@@ -115,30 +117,60 @@ class SelfVerificationEngine:
         workspace_root: Path,
         commands: Optional[list[VerificationCommand]] = None,
         timeout: int = 60,
+        sandbox: Optional[ExecutionSandbox] = None,
     ) -> None:
         self.workspace_root = workspace_root.resolve()
         self.commands = commands if commands is not None else detect_project_commands(self.workspace_root)
         self.timeout = timeout
+        self.sandbox = sandbox or ExecutionSandbox(SandboxConfig(self.workspace_root))
 
     def _run_command(self, vc: VerificationCommand) -> StepOutcome:
-        proc = subprocess.run(
-            vc.command,
-            shell=True,
-            cwd=str(self.workspace_root),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=self.timeout,
-        )
-        return StepOutcome(
-            stage=vc.stage,
-            command=vc.command,
-            ok=proc.returncode == 0,
-            exit_code=proc.returncode,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
-        )
+        try:
+            proc = self.sandbox.execute(
+                vc.command,
+                shell=True,
+                cwd=self.workspace_root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.timeout,
+            )
+            return StepOutcome(
+                stage=vc.stage,
+                command=vc.command,
+                ok=proc.returncode == 0,
+                exit_code=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+            )
+        except EgressDenied as err:
+            return StepOutcome(
+                stage=vc.stage,
+                command=vc.command,
+                ok=False,
+                exit_code=126,
+                stdout="",
+                stderr=f"{err.code}: {err}",
+            )
+        except subprocess.TimeoutExpired as err:
+            return StepOutcome(
+                stage=vc.stage,
+                command=vc.command,
+                ok=False,
+                exit_code=124,
+                stdout=(err.stdout or "") if isinstance(err.stdout, str) else "",
+                stderr=f"Command timed out after {self.timeout}s.",
+            )
+        except OSError as err:
+            return StepOutcome(
+                stage=vc.stage,
+                command=vc.command,
+                ok=False,
+                exit_code=1,
+                stdout="",
+                stderr=str(err),
+            )
 
     def _collect_diff_summary(self) -> str:
         proc = subprocess.run(

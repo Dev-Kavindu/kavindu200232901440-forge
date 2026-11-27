@@ -23,11 +23,15 @@ def _sanitize_gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
     """Inline $ref/$defs and strip JSON Schema fields unsupported by Gemini API."""
     defs = schema.get("$defs", {})
 
-    def _clean(node: Any) -> Any:
+    def _clean(node: Any, *, property_map: bool = False) -> Any:
         if isinstance(node, list):
             return [_clean(item) for item in node]
         if not isinstance(node, dict):
             return node
+
+        # Keys in a properties mapping are field names, not schema keywords.
+        if property_map:
+            return {name: _clean(property_schema) for name, property_schema in node.items()}
 
         if "$ref" in node:
             ref_name = str(node["$ref"]).split("/")[-1]
@@ -50,7 +54,27 @@ def _sanitize_gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
         for k, v in node.items():
             if k in skip:
                 continue
-            out[k] = _clean(v)
+            if k == "properties" and isinstance(v, dict):
+                out[k] = _clean(v, property_map=True)
+            else:
+                out[k] = _clean(v)
+
+        if "required" in out:
+            properties = out.get("properties")
+            required = out["required"]
+            valid_required = (
+                [
+                    name
+                    for name in required
+                    if isinstance(name, str) and isinstance(properties, dict) and name in properties
+                ]
+                if isinstance(required, list)
+                else []
+            )
+            if valid_required:
+                out["required"] = valid_required
+            else:
+                out.pop("required", None)
         return out
 
     cleaned = _clean(schema)

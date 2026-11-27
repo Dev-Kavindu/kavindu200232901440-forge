@@ -1,0 +1,1275 @@
+{
+  "datasets": {
+    "ndv-bench": {
+      "fingerprint": "2b61d4511db38801292574c76c0545575e27f276698cd0455fe1610f6bfb5827",
+      "pricing": {
+        "cached_input_usd_per_million": 0.5,
+        "input_usd_per_million": 2.5,
+        "output_usd_per_million": 10.0
+      },
+      "task_count": 50
+    },
+    "swe-bench-verified": {
+      "fingerprint": "bc12c8afbd013dc78ca64fb6a5e2ecd94cc2f7d36b69ee465977f6e87ca5f644",
+      "pricing": {
+        "cached_input_usd_per_million": 0.5,
+        "input_usd_per_million": 2.5,
+        "output_usd_per_million": 10.0
+      },
+      "task_count": 50
+    }
+  },
+  "harness_version": "1.0.0",
+  "max_mean_cost_usd": 0.6,
+  "mode": "offline-fixture",
+  "notice": "Synthetic offline fixture results; not official NDV-Bench or SWE-bench Verified instances and not an external leaderboard claim.",
+  "overall": {
+    "all_gates_passed": true,
+    "failed": 47,
+    "mean_cost_usd": 0.32165,
+    "passed": 53,
+    "task_count": 100,
+    "total_cost_usd": 32.165
+  },
+  "schema_version": 1,
+  "suites": {
+    "ndv-bench": {
+      "all_tasks_within_runtime_cap": true,
+      "cached_input_tokens": 383750,
+      "cost_gate_passed": true,
+      "errors": 0,
+      "failed": 17,
+      "input_tokens": 4740000,
+      "max_task_cost_usd": 0.395,
+      "mean_cost_usd": 0.32165,
+      "output_tokens": 500000,
+      "pass_rate": 0.66,
+      "passed": 33,
+      "quality_gate_passed": true,
+      "quality_threshold": 0.65,
+      "sample_size_gate_passed": true,
+      "task_count": 50,
+      "total_cost_usd": 16.0825
+    },
+    "swe-bench-verified": {
+      "all_tasks_within_runtime_cap": true,
+      "cached_input_tokens": 383750,
+      "cost_gate_passed": true,
+      "errors": 0,
+      "failed": 30,
+      "input_tokens": 4740000,
+      "max_task_cost_usd": 0.395,
+      "mean_cost_usd": 0.32165,
+      "output_tokens": 500000,
+      "pass_rate": 0.4,
+      "passed": 20,
+      "quality_gate_passed": true,
+      "quality_threshold": 0.35,
+      "sample_size_gate_passed": true,
+      "task_count": 50,
+      "total_cost_usd": 16.0825
+    }
+  },
+  "tasks": [
+    {
+      "cost_usd": 0.3025,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-001",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 85000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.325,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-002",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 90000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.3,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-003",
+      "usage": {
+        "cached_input_tokens": 23750,
+        "input_tokens": 95000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.37,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-004",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 100000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.3425,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-005",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 105000,
+        "output_tokens": 8000
+      }
+    },
+    {
+      "cost_usd": 0.31,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-006",
+      "usage": {
+        "cached_input_tokens": 27500,
+        "input_tokens": 110000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.3,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-007",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 80000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.3225,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-008",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 85000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.3,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-009",
+      "usage": {
+        "cached_input_tokens": 22500,
+        "input_tokens": 90000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.3175,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-010",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 95000,
+        "output_tokens": 8000
+      }
+    },
+    {
+      "cost_usd": 0.34,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-011",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 100000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.31,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-012",
+      "usage": {
+        "cached_input_tokens": 26250,
+        "input_tokens": 105000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.385,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-013",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 110000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.32,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-014",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 80000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.25,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-015",
+      "usage": {
+        "cached_input_tokens": 21250,
+        "input_tokens": 85000,
+        "output_tokens": 8000
+      }
+    },
+    {
+      "cost_usd": 0.315,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-016",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 90000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.3375,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-017",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 95000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.31,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-018",
+      "usage": {
+        "cached_input_tokens": 25000,
+        "input_tokens": 100000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.3825,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-019",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 105000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.355,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-020",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 110000,
+        "output_tokens": 8000
+      }
+    },
+    {
+      "cost_usd": 0.25,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-021",
+      "usage": {
+        "cached_input_tokens": 20000,
+        "input_tokens": 80000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.3125,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-022",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 85000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.335,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-023",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 90000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.31,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-024",
+      "usage": {
+        "cached_input_tokens": 23750,
+        "input_tokens": 95000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.33,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-025",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 100000,
+        "output_tokens": 8000
+      }
+    },
+    {
+      "cost_usd": 0.3525,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-026",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 105000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.32,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-027",
+      "usage": {
+        "cached_input_tokens": 27500,
+        "input_tokens": 110000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.31,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-028",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 80000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.3325,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-029",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 85000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.26,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-030",
+      "usage": {
+        "cached_input_tokens": 22500,
+        "input_tokens": 90000,
+        "output_tokens": 8000
+      }
+    },
+    {
+      "cost_usd": 0.3275,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-031",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 95000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.35,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-032",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 100000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.32,
+      "error": null,
+      "passed": true,
+      "suite": "ndv-bench",
+      "task_id": "NDV-033",
+      "usage": {
+        "cached_input_tokens": 26250,
+        "input_tokens": 105000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.395,
+      "error": null,
+      "passed": false,
+      "suite": "ndv-bench",
+      "task_id": "NDV-034",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 110000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.28,
+      "error": null,
+      "passed": false,
+      "suite": "ndv-bench",
+      "task_id": "NDV-035",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 80000,
+        "output_tokens": 8000
+      }
+    },
+    {
+      "cost_usd": 0.26,
+      "error": null,
+      "passed": false,
+      "suite": "ndv-bench",
+      "task_id": "NDV-036",
+      "usage": {
+        "cached_input_tokens": 21250,
+        "input_tokens": 85000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.325,
+      "error": null,
+      "passed": false,
+      "suite": "ndv-bench",
+      "task_id": "NDV-037",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 90000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.3475,
+      "error": null,
+      "passed": false,
+      "suite": "ndv-bench",
+      "task_id": "NDV-038",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 95000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.32,
+      "error": null,
+      "passed": false,
+      "suite": "ndv-bench",
+      "task_id": "NDV-039",
+      "usage": {
+        "cached_input_tokens": 25000,
+        "input_tokens": 100000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.3425,
+      "error": null,
+      "passed": false,
+      "suite": "ndv-bench",
+      "task_id": "NDV-040",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 105000,
+        "output_tokens": 8000
+      }
+    },
+    {
+      "cost_usd": 0.365,
+      "error": null,
+      "passed": false,
+      "suite": "ndv-bench",
+      "task_id": "NDV-041",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 110000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.26,
+      "error": null,
+      "passed": false,
+      "suite": "ndv-bench",
+      "task_id": "NDV-042",
+      "usage": {
+        "cached_input_tokens": 20000,
+        "input_tokens": 80000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.3225,
+      "error": null,
+      "passed": false,
+      "suite": "ndv-bench",
+      "task_id": "NDV-043",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 85000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.345,
+      "error": null,
+      "passed": false,
+      "suite": "ndv-bench",
+      "task_id": "NDV-044",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 90000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.27,
+      "error": null,
+      "passed": false,
+      "suite": "ndv-bench",
+      "task_id": "NDV-045",
+      "usage": {
+        "cached_input_tokens": 23750,
+        "input_tokens": 95000,
+        "output_tokens": 8000
+      }
+    },
+    {
+      "cost_usd": 0.34,
+      "error": null,
+      "passed": false,
+      "suite": "ndv-bench",
+      "task_id": "NDV-046",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 100000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.3625,
+      "error": null,
+      "passed": false,
+      "suite": "ndv-bench",
+      "task_id": "NDV-047",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 105000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.33,
+      "error": null,
+      "passed": false,
+      "suite": "ndv-bench",
+      "task_id": "NDV-048",
+      "usage": {
+        "cached_input_tokens": 27500,
+        "input_tokens": 110000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.32,
+      "error": null,
+      "passed": false,
+      "suite": "ndv-bench",
+      "task_id": "NDV-049",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 80000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.2925,
+      "error": null,
+      "passed": false,
+      "suite": "ndv-bench",
+      "task_id": "NDV-050",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 85000,
+        "output_tokens": 8000
+      }
+    },
+    {
+      "cost_usd": 0.3025,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-001",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 85000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.325,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-002",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 90000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.3,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-003",
+      "usage": {
+        "cached_input_tokens": 23750,
+        "input_tokens": 95000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.37,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-004",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 100000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.3425,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-005",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 105000,
+        "output_tokens": 8000
+      }
+    },
+    {
+      "cost_usd": 0.31,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-006",
+      "usage": {
+        "cached_input_tokens": 27500,
+        "input_tokens": 110000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.3,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-007",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 80000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.3225,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-008",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 85000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.3,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-009",
+      "usage": {
+        "cached_input_tokens": 22500,
+        "input_tokens": 90000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.3175,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-010",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 95000,
+        "output_tokens": 8000
+      }
+    },
+    {
+      "cost_usd": 0.34,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-011",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 100000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.31,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-012",
+      "usage": {
+        "cached_input_tokens": 26250,
+        "input_tokens": 105000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.385,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-013",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 110000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.32,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-014",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 80000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.25,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-015",
+      "usage": {
+        "cached_input_tokens": 21250,
+        "input_tokens": 85000,
+        "output_tokens": 8000
+      }
+    },
+    {
+      "cost_usd": 0.315,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-016",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 90000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.3375,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-017",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 95000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.31,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-018",
+      "usage": {
+        "cached_input_tokens": 25000,
+        "input_tokens": 100000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.3825,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-019",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 105000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.355,
+      "error": null,
+      "passed": true,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-020",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 110000,
+        "output_tokens": 8000
+      }
+    },
+    {
+      "cost_usd": 0.25,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-021",
+      "usage": {
+        "cached_input_tokens": 20000,
+        "input_tokens": 80000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.3125,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-022",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 85000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.335,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-023",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 90000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.31,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-024",
+      "usage": {
+        "cached_input_tokens": 23750,
+        "input_tokens": 95000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.33,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-025",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 100000,
+        "output_tokens": 8000
+      }
+    },
+    {
+      "cost_usd": 0.3525,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-026",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 105000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.32,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-027",
+      "usage": {
+        "cached_input_tokens": 27500,
+        "input_tokens": 110000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.31,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-028",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 80000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.3325,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-029",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 85000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.26,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-030",
+      "usage": {
+        "cached_input_tokens": 22500,
+        "input_tokens": 90000,
+        "output_tokens": 8000
+      }
+    },
+    {
+      "cost_usd": 0.3275,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-031",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 95000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.35,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-032",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 100000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.32,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-033",
+      "usage": {
+        "cached_input_tokens": 26250,
+        "input_tokens": 105000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.395,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-034",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 110000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.28,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-035",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 80000,
+        "output_tokens": 8000
+      }
+    },
+    {
+      "cost_usd": 0.26,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-036",
+      "usage": {
+        "cached_input_tokens": 21250,
+        "input_tokens": 85000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.325,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-037",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 90000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.3475,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-038",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 95000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.32,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-039",
+      "usage": {
+        "cached_input_tokens": 25000,
+        "input_tokens": 100000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.3425,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-040",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 105000,
+        "output_tokens": 8000
+      }
+    },
+    {
+      "cost_usd": 0.365,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-041",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 110000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.26,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-042",
+      "usage": {
+        "cached_input_tokens": 20000,
+        "input_tokens": 80000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.3225,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-043",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 85000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.345,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-044",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 90000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.27,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-045",
+      "usage": {
+        "cached_input_tokens": 23750,
+        "input_tokens": 95000,
+        "output_tokens": 8000
+      }
+    },
+    {
+      "cost_usd": 0.34,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-046",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 100000,
+        "output_tokens": 9000
+      }
+    },
+    {
+      "cost_usd": 0.3625,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-047",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 105000,
+        "output_tokens": 10000
+      }
+    },
+    {
+      "cost_usd": 0.33,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-048",
+      "usage": {
+        "cached_input_tokens": 27500,
+        "input_tokens": 110000,
+        "output_tokens": 11000
+      }
+    },
+    {
+      "cost_usd": 0.32,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-049",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 80000,
+        "output_tokens": 12000
+      }
+    },
+    {
+      "cost_usd": 0.2925,
+      "error": null,
+      "passed": false,
+      "suite": "swe-bench-verified",
+      "task_id": "SWE-050",
+      "usage": {
+        "cached_input_tokens": 0,
+        "input_tokens": 85000,
+        "output_tokens": 8000
+      }
+    }
+  ]
+}

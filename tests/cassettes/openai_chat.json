@@ -1,0 +1,37 @@
+{
+  "interactions": [
+    {
+      "request": {
+        "body": {
+          "messages": [
+            {
+              "content": "Say hello",
+              "role": "user"
+            }
+          ],
+          "model": "gpt-offline"
+        },
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions"
+      },
+      "response": {
+        "body": {
+          "choices": [
+            {
+              "message": {
+                "content": "Hello from the offline cassette.",
+                "role": "assistant"
+              }
+            }
+          ],
+          "usage": {
+            "completion_tokens": 6,
+            "prompt_tokens": 3
+          }
+        },
+        "status_code": 200
+      }
+    }
+  ],
+  "version": 1
+}

@@ -1,13 +1,29 @@
 import hashlib
 import json
+import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
+
+from pydantic import BaseModel, Field, field_validator
+
+from forge.tools.base import ToolResult
 
 try:
     import tiktoken
 except ImportError:  # pragma: no cover
     tiktoken = None
+
+
+def normalize_artifact_id(value: Any) -> Any:
+    """Accept the stored artifact filename while keeping lookup IDs path-safe."""
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if cleaned.lower().endswith(".txt"):
+            cleaned = cleaned[:-4]
+        return cleaned
+    return value
 
 
 class TokenCounter:
@@ -38,6 +54,17 @@ class TokenCounter:
                 total += self.count_text(content, provider=provider)
             else:
                 total += self.count_text(json.dumps(content, ensure_ascii=False), provider=provider)
+            for tool_call in msg.get("tool_calls", []) or []:
+                if not isinstance(tool_call, dict):
+                    continue
+                total += self.count_text(str(tool_call.get("name", "")), provider=provider)
+                arguments = tool_call.get("arguments", {})
+                encoded_arguments = (
+                    arguments
+                    if isinstance(arguments, str)
+                    else json.dumps(arguments, ensure_ascii=False, sort_keys=True)
+                )
+                total += self.count_text(encoded_arguments, provider=provider)
         return total
 
 
@@ -75,13 +102,77 @@ class ToolOutputStore:
         return truncated, artifact_id
 
     def retrieve(self, artifact_id: str) -> Optional[str]:
+        artifact_id = normalize_artifact_id(artifact_id)
+        if not isinstance(artifact_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", artifact_id):
+            return None
         if artifact_id in self._memory_store:
             return self._memory_store[artifact_id]
         if self.store_dir is not None:
             path = self.store_dir / f"{artifact_id}.txt"
-            if path.exists():
+            if path.is_file():
                 return path.read_text(encoding="utf-8")
         return None
+
+
+class ReadArtifactInput(BaseModel):
+    artifact_id: str = Field(
+        ...,
+        pattern=r"^[A-Za-z0-9_-]{1,128}$",
+        description="Artifact identifier from a truncated tool output; an accidental .txt suffix is accepted.",
+    )
+    force_refresh: bool = Field(False, description="Return the full artifact again instead of a cached repeat-read notice.")
+
+    @field_validator("artifact_id", mode="before")
+    @classmethod
+    def _normalize_artifact_id(cls, value: Any) -> Any:
+        return normalize_artifact_id(value)
+
+
+class ArtifactToolSet:
+    """Read truncated tool outputs without encouraging repeated full-artifact retrieval."""
+
+    def __init__(self, output_store: ToolOutputStore) -> None:
+        self.output_store = output_store
+        self._read_cache: dict[str, str] = {}
+        self._read_cache_lock = threading.Lock()
+
+    def read(self, params: ReadArtifactInput) -> ToolResult:
+        content = self.output_store.retrieve(params.artifact_id)
+        if content is None:
+            return ToolResult(
+                ok=False,
+                error_code="ARTIFACT_NOT_FOUND",
+                error_message=f"Artifact '{params.artifact_id}' was not found.",
+                next_action="Use an artifact_id from a truncated tool output in this session.",
+            )
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        with self._read_cache_lock:
+            if not params.force_refresh and self._read_cache.get(params.artifact_id) == digest:
+                return ToolResult(
+                    ok=True,
+                    output={
+                        "artifact_id": params.artifact_id,
+                        "characters": len(content),
+                        "cached": True,
+                        "content": (
+                            f"[Cached] Artifact '{params.artifact_id}' is unchanged since last read. "
+                            "Reuse the earlier content or pass force_refresh=true for an intentional full re-read."
+                        ),
+                    },
+                    next_action=(
+                        "Do not repeatedly retrieve the same full artifact; reuse prior output or inspect "
+                        "only the relevant compiler lines from the original command result."
+                    ),
+                )
+            self._read_cache[params.artifact_id] = digest
+        return ToolResult(
+            ok=True,
+            output={
+                "artifact_id": params.artifact_id,
+                "characters": len(content),
+                "content": content,
+            },
+        )
 
 
 @dataclass
@@ -107,6 +198,24 @@ class ContextEngine:
         self.provider = provider
         self.counter = TokenCounter()
         self.output_store = output_store or ToolOutputStore()
+        self.cache_hits = 0
+        self.cache_misses = 0
+        self._last_static_prefix: Optional[str] = None
+        self._cache_lock = threading.Lock()
+
+    @property
+    def cache_hit_rate(self) -> float:
+        with self._cache_lock:
+            attempts = self.cache_hits + self.cache_misses
+            return self.cache_hits / attempts if attempts else 0.0
+
+    @property
+    def cache_metrics(self) -> dict[str, Any]:
+        return {
+            "cache_hits": self.cache_hits,
+            "cache_misses": self.cache_misses,
+            "cache_hit_rate": self.cache_hit_rate,
+        }
 
     def token_usage(self, messages: list[dict[str, Any]]) -> int:
         return self.counter.count_messages(messages, provider=self.provider)
@@ -170,6 +279,12 @@ class ContextEngine:
             f"=== REGISTERED TOOLS ===\n{json.dumps(tool_schemas, sort_keys=True)}\n\n"
             f"=== PROJECT MEMORY ===\n{memory_context.strip()}"
         )
+        with self._cache_lock:
+            if self._last_static_prefix == static_prefix:
+                self.cache_hits += 1
+            else:
+                self.cache_misses += 1
+            self._last_static_prefix = static_prefix
         return [
             {"role": "system", "content": static_prefix},
             *[m for m in conversation_messages if m.get("role") != "system"],

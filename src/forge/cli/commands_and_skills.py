@@ -1,7 +1,12 @@
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+
 import yaml
+from pydantic import AliasChoices, BaseModel, Field
+
+from forge.tools.base import ToolResult
 
 
 @dataclass
@@ -44,6 +49,38 @@ class SlashCommandManager:
         return template.replace("$ARGUMENTS", arguments).strip()
 
 
+class LoadSkillInput(BaseModel):
+    skill_name: str = Field(
+        ...,
+        min_length=1,
+        validation_alias=AliasChoices("skill_name", "name"),
+        description="Name of an available skill to load in full.",
+    )
+
+
+class SkillToolSet:
+    """Expose lazy skill loading as a read-only tool."""
+
+    def __init__(self, registry: "LazySkillRegistry") -> None:
+        self.registry = registry
+
+    def load(self, params: LoadSkillInput) -> ToolResult:
+        try:
+            body = self.registry.load_skill(params.skill_name)
+        except KeyError:
+            available = ", ".join(sorted(self.registry._index)) or "none"
+            return ToolResult(
+                ok=False,
+                error_code="SKILL_NOT_FOUND",
+                error_message=f"Unknown skill: '{params.skill_name}'.",
+                next_action=f"Choose an available skill: {available}.",
+            )
+        return ToolResult(
+            ok=True,
+            output={"skill_name": params.skill_name, "content": body},
+        )
+
+
 class LazySkillRegistry:
     """Indexes skill metadata upfront and lazily loads full skill bodies on demand (FR-16)."""
 
@@ -51,6 +88,7 @@ class LazySkillRegistry:
         self.skills_dir = skills_dir.resolve()
         self._index: dict[str, SkillMetadata] = {}
         self._loaded_bodies: dict[str, str] = {}
+        self._lock = threading.Lock()
         self.refresh()
 
     def refresh(self) -> None:
@@ -58,7 +96,9 @@ class LazySkillRegistry:
         if not self.skills_dir.is_dir():
             return
 
-        for md_file in sorted(self.skills_dir.glob("*.md")):
+        candidates = sorted(self.skills_dir.glob("*.md"))
+        candidates.extend(sorted(self.skills_dir.glob("*/SKILL.md")))
+        for md_file in dict.fromkeys(candidates):
             raw = md_file.read_text(encoding="utf-8")
             if not raw.startswith("---"):
                 continue
@@ -96,15 +136,16 @@ class LazySkillRegistry:
 
     def load_skill(self, skill_name: str) -> str:
         """Lazily read and cache the full Markdown body of a skill."""
-        if skill_name in self._loaded_bodies:
-            return self._loaded_bodies[skill_name]
+        with self._lock:
+            if skill_name in self._loaded_bodies:
+                return self._loaded_bodies[skill_name]
 
-        meta = self._index.get(skill_name)
-        if meta is None:
-            raise KeyError(f"Unknown skill: '{skill_name}'")
+            meta = self._index.get(skill_name)
+            if meta is None:
+                raise KeyError(f"Unknown skill: '{skill_name}'")
 
-        raw = meta.path.read_text(encoding="utf-8")
-        parts = raw.split("---", 2)
-        body = parts[2].strip() if len(parts) >= 3 else raw.strip()
-        self._loaded_bodies[skill_name] = body
-        return body
+            raw = meta.path.read_text(encoding="utf-8")
+            parts = raw.split("---", 2)
+            body = parts[2].strip() if len(parts) >= 3 else raw.strip()
+            self._loaded_bodies[skill_name] = body
+            return body

@@ -1,66 +1,113 @@
 # FORGE — System Architecture
 
-FORGE is an autonomous, security-hardened software engineering agent platform structured into **8 decoupled layers**. Every tool invocation, model call, and state mutation passes through explicit boundaries to guarantee safety, determinism, and crash recovery.
+> **Proprietary notice — Noob Dev.** FORGE (`NDV-SRS-2026-007`) is confidential proprietary work product of Noob Dev. All rights reserved. Unauthorized reproduction, distribution, or use is prohibited.
+
+FORGE is an autonomous software-engineering platform organized into **eight layers**. `src/forge/runtime.py` is the composition root. The default execution path remains `ForgeRuntime.run()`; the opt-in CrewAI path adds a phase backbone without transferring FORGE's policy or execution authority.
 
 ## 8-Layer Architecture Overview
 
-    +-----------------------------------------------------------------------+
-    | Layer 1: CLI & Interaction Surface (src/forge/cli/, main.py)          |
-    |   Headless/CI Mode (stream-json), Safe Git Ops, Slash Commands/Skills |
-    +-----------------------------------+-----------------------------------+
-                                        |
-    +-----------------------------------v-----------------------------------+
-    | Layer 2: Orchestrator (src/forge/orchestrator/)                       |
-    |   AgenticLoop, PlanMode, SubagentScheduler, ModelRouter, Verifier     |
-    +-----------------------------------+-----------------------------------+
-                                        |
-    +-----------------------------------v-----------------------------------+
-    | Layer 3: Tool Registry & MCP Bridge (src/forge/tools/, mcp/)          |
-    |   FileTools, PersistentBash, Search/Todo, MCP Client/Server (JSONRPC) |
-    +-----------------------------------+-----------------------------------+
-                                        |
-    +-----------------------------------v-----------------------------------+
-    | Layer 4: Policy & Security Engine (src/forge/policy/)                 |
-    |   PermissionEngine, Shell-AST Analyzer, Lifecycle Hooks, Redactor     |
-    +-----------------------------------+-----------------------------------+
-                                        |
-    +-----------------------------------v-----------------------------------+
-    | Layer 5: Context Engine (src/forge/context/)                          |
-    |   TokenCounter, Auto-Compaction, Output Truncation, Cache Prefixing   |
-    +-----------------------------------+-----------------------------------+
-                                        |
-    +-----------------------------------v-----------------------------------+
-    | Layer 6: Memory & Code Index (src/forge/memory/)                      |
-    |   Hierarchical FORGE.md (/remember), Tree-sitter Symbol Graph         |
-    +-----------------------------------+-----------------------------------+
-                                        |
-    +-----------------------------------v-----------------------------------+
-    | Layer 7: Sandbox & Workspace Isolation (src/forge/sandbox/)           |
-    |   GitWorktreeManager (parallel writers, auto-merge, conflict detect)  |
-    +-----------------------------------+-----------------------------------+
-                                        |
-    +-----------------------------------v-----------------------------------+
-    | Layer 8: State, Recovery & Telemetry (src/forge/state/)               |
-    |   Atomic Checkpoints (/rewind, --resume), OTel Spans, JSONL Replay    |
-    +-----------------------------------------------------------------------+
+```text
++-----------------------------------------------------------------------+
+| Layer 1: CLI & Interaction Surface (src/forge/cli/, main.py)          |
+|   TUI, headless stream-json, safe Git ops, commands, skills, dashboard |
++-----------------------------------+-----------------------------------+
+                                    |
++-----------------------------------v-----------------------------------+
+| Layer 2: Orchestrator (src/forge/orchestrator/)                       |
+|   CrewAI Flow/Crew adapter, AgenticLoop, Plan Mode, Subagents,         |
+|   ModelRouter, ContextCompaction boundary, SelfVerificationEngine     |
++-----------------------------------+-----------------------------------+
+                                    |
++-----------------------------------v-----------------------------------+
+| Layer 3: Tool Registry & MCP Bridge (src/forge/tools/, mcp/)          |
+|   Typed tools, parallel dispatch, JSON-RPC 2.0 MCP client/server      |
++-----------------------------------+-----------------------------------+
+                                    |
++-----------------------------------v-----------------------------------+
+| Layer 4: Policy & Security Engine (src/forge/policy/)                 |
+|   PermissionEngine, Shell-AST analysis, lifecycle hooks, redaction    |
++-----------------------------------+-----------------------------------+
+                                    |
++-----------------------------------v-----------------------------------+
+| Layer 5: Context Engine (src/forge/context/)                          |
+|   Token estimates, compaction, output artifacts, stable prompt prefix |
++-----------------------------------+-----------------------------------+
+                                    |
++-----------------------------------v-----------------------------------+
+| Layer 6: Memory & Code Index (src/forge/memory/)                      |
+|   Hierarchical FORGE.md, incremental symbols/references, lexical index|
++-----------------------------------+-----------------------------------+
+                                    |
++-----------------------------------v-----------------------------------+
+| Layer 7: Sandbox & Workspace Isolation (src/forge/sandbox/)           |
+|   ExecutionSandbox, egress preflight, optional containers, worktrees  |
++-----------------------------------+-----------------------------------+
+                                    |
++-----------------------------------v-----------------------------------+
+| Layer 8: State, Recovery & Telemetry (src/forge/state/)               |
+|   Atomic checkpoints, resume/rewind, hash-chained JSONL, custom spans |
++-----------------------------------------------------------------------+
+```
+
+The diagram shows dependency direction, not a claim that every request traverses every layer. For example, read-only tools do not invoke the checkpoint mutation path, and provider/MCP connections have distinct administrator-configured network boundaries.
 
 ## Layer Responsibilities
 
-| Layer | Module Path | Core Capabilities | Requirements |
+| Layer | Module Path | Implemented Capabilities | Requirements |
 |---|---|---|---|
-| **1. CLI & Interaction** | `src/forge/cli/`, `src/forge/main.py` | Headless CI (`forge -p --output-format stream-json`), deterministic exit codes, safe Git ops (no force-push), custom slash commands (`.forge/commands/*.md`), lazy skills (`.forge/skills/*.md`). | FR-14, FR-16 |
-| **2. Orchestrator** | `src/forge/orchestrator/` | Model -> Parallel Tool -> Observation loop with turn/token/USD budgets and `Esc` interrupt; Plan Mode (`approve`/`edit`/`reject` -> live todos); concurrent isolated Subagents; multi-provider Model Router with jittered backoff & failover; Self-Verification Loop with evidence. | FR-01, FR-05, FR-06, FR-13, FR-15 |
-| **3. Tools & MCP** | `src/forge/tools/`, `src/forge/mcp/` | Atomic file editing with stale-write protection (`Read`, `Write`, `Edit`, `MultiEdit`); persistent stateful `Bash` with background jobs & timeouts; `Glob`/`Grep`/`TodoWrite`; JSON-RPC 2.0 MCP Client (`stdio` + HTTP) & Server. | FR-02, FR-03, FR-12 |
-| **4. Policy Engine** | `src/forge/policy/` | Scoped permission rules (`deny` always wins across global/project/session); container-gated `bypass` mode; Shell-AST analyzer blocking chained/nested destructive commands; Lifecycle Hooks (`exit 2` blocks); Secret Redactor before LLM calls. | FR-04, FR-11, Security NFR |
-| **5. Context Engine** | `src/forge/context/` | Provider-aware token counting; auto-compaction at 80% window threshold preserving goal/plan/decisions/errors; large tool output truncation with artifact retrieval; static-prefix prompt ordering for >= 60% cache hits. | FR-08 |
-| **6. Memory & Index** | `src/forge/memory/` | Global -> Repo -> Subdirectory `FORGE.md` hierarchy + `/remember`; Tree-sitter Python AST symbol graph + incremental hash-based updates + cosine similarity search (`< 300ms` queries). | FR-09 |
-| **7. Sandbox** | `src/forge/sandbox/` | Isolated Git worktrees per concurrent `Implementer` subagent, branch commits, auto-merge, and semantic conflict escalation. | FR-07 |
-| **8. State & Telemetry** | `src/forge/state/` | Content-addressed blob store with `os.fsync` + `os.replace` atomic writes for `/rewind` and crash-safe `--resume`; OpenTelemetry-compatible nested spans + append-only replayable JSONL transcripts. | FR-10, FR-17 |
+| **1. CLI & Interaction** | `src/forge/cli/`, `src/forge/main.py` | Interactive TUI; headless `stream-json`; deterministic exit codes; safe Git helpers; slash commands; lazy skills; local dashboard; MCP server entry point. | FR-14, FR-16, FR-17 |
+| **2. Orchestrator** | `src/forge/orchestrator/` | Bounded model → parallel-tool → observation loop; cancellation checkpoints; Plan Mode; production subagent scheduler; CrewAI phase Flow; role routing, retries, failover, and budget reservation; evidence-backed verification and fix attempts. | FR-01, FR-05, FR-06, FR-13, FR-15 |
+| **3. Tools & MCP** | `src/forge/tools/`, `src/forge/mcp/` | Typed registry; atomic file/notebook edits; persistent Bash and background jobs; search/todo/artifact tools; allowlisted WebFetch; Git tools; MCP client over stdio and Streamable HTTP/SSE; MCP server. | FR-02, FR-03, FR-12 |
+| **4. Policy Engine** | `src/forge/policy/` | User/project/local rule scopes; deny-first decisions; ASK/ACCEPT_EDITS/PLAN/BYPASS modes; shell AST evaluation of chained commands and redirect targets; six lifecycle hooks; recursive secret redaction before provider dispatch. | FR-04, FR-11, SEC NFRs |
+| **5. Context Engine** | `src/forge/context/` | Provider-aware token estimation; 80% compaction threshold; preservation of goal, plan, decisions, and unresolved errors; bounded tool output with artifact retrieval; stable static prompt prefix and local cache counters. | FR-08 |
+| **6. Memory & Index** | `src/forge/memory/` | Global → repository → subdirectory `FORGE.md`; `/remember`; Python tree-sitter symbols/references; incremental hash-based updates; lexical similarity search for supported source files. | FR-09 |
+| **7. Sandbox** | `src/forge/sandbox/` | Shared execution-policy object; workspace confinement; static path/network preflight; default-deny egress with exact/wildcard host allowlists and public-address checks; optional Docker/Podman command hardening; Git worktree isolation and conflict escalation. | FR-07, SEC/REL NFRs |
+| **8. State & Telemetry** | `src/forge/state/` | SHA-256 content-addressed snapshots; atomic metadata replacement; `/rewind` and `--resume`; custom nested spans; append-only sequence- and hash-chained JSONL transcripts; replay/integrity checks; dashboard. | FR-10, FR-17 |
+
+## CrewAI Backbone Contract
+
+`src/forge/orchestrator/crewai_flow.py` is activated lazily by `ForgeRuntime.crewai`, `build_crewai_flow()`, or `run_with_crewai()`.
+
+1. A real CrewAI `Flow` sequences **prepare → execute → verify**.
+2. Each phase constructs a real CrewAI `Crew` with two declarative agents and two tasks. CrewAI memory, planning, cache, tracing, tools, and delegation are disabled for these metadata crews.
+3. `ForgeCrew.kickoff()` delegates to a FORGE phase executor and returns a CrewAI `CrewOutput`; it does not invoke CrewAI's default agent executor.
+4. `ForgeManagedLLM.call()` and `acall()` raise a hard error. Every real model request still goes through `ForgeRuntime.build_model_callable()` and `ModelRouter`.
+5. The execute phase calls the existing `ForgeRuntime.run()`. The verify phase renders `last_verification_report` as evidence. Limits, resume session, auto-verify selection, and initial messages are forwarded to FORGE.
+6. `run_with_crewai()` reconstructs the existing `LoopRunResult` contract. Direct `run()` remains available and unchanged.
+
+Consequently, FORGE retains authority over edits, tool calls, permission decisions, shell/notebook execution, sandbox validation, budgets, compaction, checkpoints, hooks, subagents, and verification. See ADR-001 and `tests/test_crewai_backbone_wiring.py`.
 
 ## End-to-End Request Flow
 
-1. **Ingress:** User submits a prompt via interactive CLI, slash command (`/cmd`), or headless CI (`forge -p`).
-2. **Context Assembly:** Layer 6 loads hierarchical `FORGE.md` memory; Layer 5 constructs a cache-friendly prompt (static system prompt + tool schemas + memory first, dynamic conversation last).
-3. **Redaction & Routing:** Layer 4 (`SecretRedactor`) scrubs secrets; Layer 2 (`ModelRouter`) selects the provider for the active role, enforces the hard USD budget cap, and handles 429/5xx retries and failover.
-4. **Policy-Gated Tool Execution:** Tool calls are dispatched in parallel via `ToolRegistry`. Each call passes through `PermissionEngine`, `ShellASTAnalyzer` (for `Bash`), and `PreToolUse` hooks before execution.
-5. **Verification & Persistence:** Layer 2 (`SelfVerificationEngine`) runs auto-detected lint/typecheck/test commands and quotes output as evidence. Layer 8 atomically snapshots modified files and records OTel spans to the JSONL transcript.
+1. **Ingress:** A TUI, headless, MCP-server, or CrewAI-backed request enters through Layer 1 or the runtime API.
+2. **Context assembly:** Layer 6 loads `FORGE.md`; Layer 5 orders the stable system/tool/memory prefix before dynamic conversation and compacts when its threshold is reached.
+3. **Redaction and routing:** `ModelRouter.call()` recursively redacts messages, reserves estimated budget, selects the configured role route, retries retryable 429/5xx failures, and fails over. Actual token cost is committed or the reservation is rolled back.
+4. **Policy-gated tools:** `ToolRegistry` validates arguments, evaluates deny/ask/allow policy, obtains approval when required, and runs `PreToolUse` hooks before dispatching the handler. Independent calls may execute in parallel.
+5. **Execution preflight:** File/notebook paths are workspace-contained. Bash and notebook tools validate commands/source through the shared `ExecutionSandbox`; WebFetch independently validates every URL and redirect against its allowlist and public-DNS policy.
+6. **Verification:** When enabled and applicable, `SelfVerificationEngine` runs detected commands, captures exact output and diff summary, and allows up to two fix attempts. No configured commands means a failed evidence report, not a pass.
+7. **Persistence and audit:** Mutating turns checkpoint before the next model call. Layer 8 records custom spans and hash-chained JSONL events. The CrewAI path adds `crewai.crew` phase spans and a `crewai_phase` prepare event.
+
+## Execution and Network Boundaries
+
+| Surface | Enforcement | Important boundary |
+|---|---|---|
+| File/notebook mutation | Resolved-path workspace containment, read-before-write/stale checks, atomic replacement, permission policy | Freshness check and replacement are not a single filesystem compare-and-swap operation. |
+| Bash / notebook execution | Shared command/source preflight, workspace cwd/target checks, default-deny network policy, timeouts and process cleanup | Default backend is `local`; static preflight is not an OS security boundary for arbitrary native or dynamically generated code. |
+| WebFetch | Exact/wildcard host allowlist, HTTP/HTTPS and ports 80/443 only, public-address validation, DNS pinning, redirect revalidation, 2 MB response cap | Administrator configuration is required to allow any host; live responses remain untrusted content. |
+| Optional Docker/Podman | `--network none`, dropped capabilities, `no-new-privileges`, PID limit, read-only root, tmpfs, workspace bind mount; Podman rootless mode adds `--userns=keep-id` | Container execution is optional and not the default. Docker rootlessness depends on the host daemon configuration. |
+| Provider calls | Administrator-configured OpenAI/Gemini adapters; message redaction; budget and retry controls | Provider endpoints are not governed by the execution-tool egress allowlist. |
+| MCP | Namespaced tools enter the same permission registry; stdio and HTTP transports supported | MCP server commands and administrator-configured HTTP URLs are trusted configuration and do not use `ExecutionSandbox` egress enforcement. |
+| Hooks / verifier | Commands are preflighted by `ExecutionSandbox`; hooks have timeout/exit-code blocking; verifier records structured failures | After preflight these paths invoke host subprocesses directly; they do not automatically adopt the optional container command wrapper. |
+
+## State and Telemetry Semantics
+
+- Checkpoint blobs are content-addressed by SHA-256. Metadata uses a temporary file, flush/fsync, and atomic replacement.
+- Transcripts are append-only JSONL with monotonic sequence numbers and SHA-256 hash links. Replay can detect sequence or chain modification; it is not a digitally signed audit log.
+- `TelemetryTracer` emits FORGE custom span dictionaries under the `otel_span` event name. There is no OpenTelemetry SDK exporter, so the architecture does not claim OTel protocol compliance.
+- Resume restores the last durable checkpoint. Arbitrary host-side Bash mutations are outside the file-tool snapshot inventory.
+
+## Verified Properties and Explicit Limits
+
+The offline suite covers real CrewAI Flow/Crew construction and execution, 40 adversarial attacks, five chaos scenarios, recorded-provider cassette replay, sandbox/egress behavior, and mutation testing. See `RED_TEAM_REPORT.md`, `BENCHMARK_RESULTS.md`, and `TECHNICAL_REPORT.md` for evidence and methodology.
+
+FORGE is designed for supervised repository work. Local static analysis cannot prove containment of arbitrary native code, dynamic shell generation, or every possible network library. Optional container isolation, administrator-controlled MCP/provider endpoints, OS permissions, and external review remain part of the deployment boundary. Performance targets and live-provider behavior are reported only where measured; local cache counters are not provider-reported cache hits.

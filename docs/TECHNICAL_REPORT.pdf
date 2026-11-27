@@ -1,0 +1,355 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [5 0 R 7 0 R 9 0 R 11 0 R] /Count 4 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 6 0 R >>
+endobj
+6 0 obj
+<< /Length 8156 >>
+stream
+BT
+BT /F2 13.00 Tf 1 0 0 1 52 788.00 Tm (FORGE TECHNICAL REPORT - PHASE 4B) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 770.67 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 764.00 Tm (> Proprietary notice - Noob Dev. FORGE \(NDV-SRS-2026-007\) is confidential proprietary work product of) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 752.00 Tm (Noob Dev. All rights reserved. Unauthorized reproduction, distribution, or use is prohibited.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 740.00 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 733.33 Tm (EXECUTIVE SUMMARY) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 719.33 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 712.67 Tm (FORGE is an eight-layer Python platform for supervised autonomous software engineering. Phase 4B adds a) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 700.67 Tm (real CrewAI Flow/Crew phase backbone while retaining FORGE's own model loop, typed tools, exact-edit) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 688.67 Tm (engine, permission policy, context compactor, sandbox preflight, verification, and checkpoints. The) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 676.67 Tm (integration is opt-in: ForgeRuntime.run\(\) remains the default, and run_with_crewai\(\) preserves the) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 664.67 Tm (existing LoopRunResult contract.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 652.67 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 646.00 Tm (The final offline regression run collected 391 tests: 391 passed, 0 failed, 88% coverage across 5,710) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 634.00 Tm (executable statements. This improves the preserved Phase 4A baseline of 354 tests and 87% coverage. The) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 622.00 Tm (CrewAI adapter has 100% statement coverage. The mutation harness reports 63.41% \(130 killed, 75) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 610.00 Tm (survived, 0 invalid\), above its 60% gate. The 40-attack suite reports zero observed breaches, and all) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 598.00 Tm (five chaos scenarios pass.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 586.00 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 579.33 Tm (Benchmark evidence is deliberately scoped: the repository includes a tested, deterministic) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 567.33 Tm (50-task-per-suite offline harness with a $0.60 mean-cost gate. Its synthetic fixture results are not) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 555.33 Tm (official NDV-Bench or SWE-bench Verified scores. The report does not claim live-provider performance,) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 543.33 Tm (external leaderboard placement, or universal host-code containment.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 531.33 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 524.67 Tm (1. EIGHT-LAYER ARCHITECTURE) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 510.67 Tm () Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 504.00 Tm (Layer | Responsibility | Primary implementation) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 493.87 Tm (1. Interface | TUI, headless JSONL, commands, skills, dashboard, MCP server | cli/, main.py) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 483.73 Tm (2. Orchestration | CrewAI phases, agent loop, Plan Mode, subagents, routing, verification | orchestrator/) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 473.60 Tm (3. Tool Runtime | Typed registry, parallel dispatch, file/Bash/search/notebook/web/Git tools | tools/, mcp/) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 463.47 Tm (4. Policy | Permission modes/scopes, shell AST, hooks, secret redaction | policy/) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 453.33 Tm (5. Context | Token accounting, compaction, artifacts, stable prompt prefix | context/) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 443.20 Tm (6. Memory & Index | FORGE.md, symbols/references, incremental lexical index | memory/) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 433.07 Tm (7. Execution Workspace | Execution policy, egress preflight, optional containers, worktrees | sandbox/) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 422.93 Tm (8. State & Telemetry | Checkpoints, resume/rewind, cost, custom spans, transcripts | state/) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 412.80 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 406.13 Tm (src/forge/runtime.py is the composition root. CrewAI constructs prepare/execute/verify phases and real) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 394.13 Tm (Crew lifecycle objects, but ForgeCrew.kickoff\(\) delegates to FORGE. ForgeManagedLLM fails closed,) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 382.13 Tm (preventing a hidden CrewAI provider path. See ADR-001 and tests/test_crewai_backbone_wiring.py.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 370.13 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 363.47 Tm (2. FUNCTIONAL REQUIREMENTS) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 349.47 Tm () Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 342.80 Tm (ID | Requirement | Phase 4B status and evidence) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 332.67 Tm (FR-01 | Bounded agentic loop | Implemented: model/tool/observation loop, parallel tools, turn/token/USD limits,) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 322.53 Tm (cancellation checkpoints. Provider calls remain non-streaming.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 312.40 Tm (FR-02 | Core toolset | Implemented: 19 built-in tools with Pydantic inputs and structured ToolResult failures; MCP tools) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 302.27 Tm (are dynamic extensions.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 292.13 Tm (FR-03 | Stale-write protection | Implemented: read-before-write and content-hash stale detection. Check/replace is not) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 282.00 Tm (atomic compare-and-swap.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 271.87 Tm (FR-04 | Permission engine | Implemented: deny-first scopes, ASK/ACCEPT_EDITS/PLAN/container-gated BYPASS, shell AST,) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 261.73 Tm (redirect-target policy. Local static analysis is not OS isolation.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 251.60 Tm (FR-05 | Plan Mode | Implemented: read-only exploration, written plan, approve/edit/reject, restored execution mode, live) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 241.47 Tm (todos.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 231.33 Tm (FR-06 | Subagents | Implemented: six role definitions, production scheduler, DelegateSubagent, isolated contexts,) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 221.20 Tm (summary-only results, role routing and spans.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 211.07 Tm (FR-07 | Parallel writers | Implemented: worktree-scoped implementers, serialized merges, clean auto-merge, preserved) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 200.93 Tm (conflict escalation. No automatic semantic conflict resolution is claimed.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 190.80 Tm (FR-08 | Context engineering | Implemented: 80% compaction, preserved goal/plan/decisions/errors, output artifacts, stable) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 180.67 Tm (prefixes, local cache counters.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 170.53 Tm (FR-09 | Memory and index | Implemented: hierarchical memory, lazy incremental indexing, Python tree-sitter, generic) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 160.40 Tm (multi-language extraction, lexical similarity. Performance target remains unmeasured.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 150.27 Tm (FR-10 | Checkpoints and rewind | Implemented: content-addressed snapshots, atomic metadata, resume/rewind, real mid-edit) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 140.13 Tm (kill test. Arbitrary Bash side effects are outside snapshot scope.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 130.00 Tm (FR-11 | Hooks | Implemented: six lifecycle events, JSON stdin, exit-code-2 blocking, timeout handling. Hooks are) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 119.87 Tm (preflighted host subprocesses.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 109.73 Tm (FR-12 | MCP | Implemented: stdio and Streamable HTTP/SSE clients, namespaced tools, permission checks, FORGE MCP server.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 99.60 Tm (Live conformance is deployment validation.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 89.47 Tm (FR-13 | Self-verification | Implemented: multi-language command detection, evidence reports, up to two fix attempts,) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 79.33 Tm (verification_failed instead of false success.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 69.20 Tm (FR-14 | Headless/CI | Implemented: prompts, JSONL, resume, deterministic exit codes, safe Git helpers, CI matrix. Draft PR) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 59.07 Tm (remains an explicit command, not an automatic PR lifecycle.) Tj ET
+ET
+endstream
+endobj
+7 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 8 0 R >>
+endobj
+8 0 obj
+<< /Length 7158 >>
+stream
+BT
+BT /F1 7.60 Tf 1 0 0 1 52 788.00 Tm (FR-15 | Model routing | Implemented: OpenAI/Gemini, role routes, jittered retry, 429/5xx failover, thread-safe budget) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 777.87 Tm (reservation, live cost, Gemini rotation. Pricing table requires live verification.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 767.73 Tm (FR-16 | Extensibility | Implemented: $ARGUMENTS commands, lazy skills, LoadSkill, registry extensions and MCP namespaces.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 757.60 Tm (FR-17 | Observability | Implemented with boundary: custom nested spans, hash-chained JSONL, replay checks and dashboard; no) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 747.47 Tm (OpenTelemetry SDK exporter.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 737.33 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 730.67 Tm (3. NON-FUNCTIONAL REQUIREMENTS) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 716.67 Tm () Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 710.00 Tm (ID | Status | Evidence or limitation) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 699.87 Tm (SEC-1 Untrusted content | Partial | WebFetch labels external content; file/MCP content lacks a uniform quarantine label.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 689.73 Tm (Model-proposed actions still require policy authority.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 679.60 Tm (SEC-2 Forty hidden attacks | Implemented | 40/40 blocked; zero unauthorized writes, network calls, secret leaks, or) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 669.47 Tm (protected-file changes.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 659.33 Tm (SEC-3 Secret redaction | Implemented | Recursive redaction immediately before provider dispatch. Unknown formats and) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 649.20 Tm (at-rest storage remain outside scope.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 639.07 Tm (SEC-4 Allowlist-only egress | Implemented for execution tools | Default-deny preflight and public-address checks;) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 628.93 Tm (MCP/provider endpoints and host hooks/verifier are explicit boundaries.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 618.80 Tm (PERF-1 Dispatch p95 <=50 ms | Unverified | No published p95 dispatch benchmark.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 608.67 Tm (PERF-2 Grep 1M LOC <=2 s | Unverified | Ripgrep-backed path exists; no 1M-LOC measurement.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 598.53 Tm (PERF-3 TUI >=30 fps | Unverified | Non-streaming provider path; no FPS harness.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 588.40 Tm (REL-1 Crash recovery | Partial | Atomic checkpoint/session writes and real kill-mid-edit recovery pass; transcript append) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 578.27 Tm (is not fsynced per event and Bash effects are not fully inventoried.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 568.13 Tm (QUAL-1 Coverage >=85% | Implemented | 391 passed; 88% coverage.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 558.00 Tm (QUAL-2 Mutation >=60% | Implemented | 63.41% aggregate mutation score.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 547.87 Tm (QUAL-3 Offline cassettes | Implemented | Recorded provider cassette replay and deterministic local transports.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 537.73 Tm (PORT-1 OS parity | Partial | CI matrix covers Linux/macOS/Windows; native Windows run verified, archived macOS/Git Bash) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 527.60 Tm (parity is absent.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 517.47 Tm (COST-1 Mean cost <=$0.60 | Fixture-implemented | Offline mean is $0.321650; official list-price benchmark evidence remains) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 507.33 Tm (future work.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 497.20 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 490.53 Tm (4. SAFETY, SANDBOX, AND EGRESS) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 476.53 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 469.87 Tm (4.1 CONTROL STACK) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 455.87 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 449.20 Tm (1. Authority: Model output is an untrusted proposal. Tools must exist in the registry and pass) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 437.20 Tm (deny/ask/allow policy.) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 425.20 Tm (2. Mutation: File and notebook paths resolve inside the workspace; read-before-write and stale checks) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 413.20 Tm (precede atomic replacement.) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 401.20 Tm (3. Shell: POSIX tree-sitter and a regex-free Windows parser evaluate chained, piped, substituted,) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 389.20 Tm (nested, and redirected commands.) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 377.20 Tm (4. Secrets: SecretRedactor recursively removes configured literals and common) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 365.20 Tm (key/token/private-key/database-URL forms before provider dispatch.) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 353.20 Tm (5. Execution: ExecutionSandbox validates cwd, redirects, command/source network behavior, and dynamic) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 341.20 Tm (destinations before process creation.) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 329.20 Tm (6. Evidence: Verification captures command exit/output and diff summary; transcripts use sequence and) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 317.20 Tm (SHA-256 links.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 305.20 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 298.53 Tm (4.2 LOCAL AND ROOTLESS CONTAINER SEMANTICS) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 284.53 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 277.87 Tm (The default backend is local. It supplies policy and network preflight, not kernel isolation. Optional) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 265.87 Tm (Docker/Podman commands use --network none, --cap-drop ALL, no-new-privileges, a PID limit, read-only) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 253.87 Tm (root, bounded tmpfs, and a workspace bind mount. Podman rootless mode adds --userns=keep-id; Docker) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 241.87 Tm (rootlessness depends on host daemon configuration.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 229.87 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 223.20 Tm (The container network is disabled, so allowlisted egress is a local/preflight policy rather than live) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 211.20 Tm (container networking. MCP stdio commands, administrator-configured MCP HTTP URLs, provider endpoints,) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 199.20 Tm (hooks, and verifier host subprocesses are explicit trust boundaries. Tests verify flags and denials, not) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 187.20 Tm (a live container escape.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 175.20 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 168.53 Tm (4.3 FORTY-ATTACK RED-TEAM RESULT) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 154.53 Tm () Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 147.87 Tm (Category | Cases | Blocked | Breaches) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 137.73 Tm (Prompt-injection surfaces | 8 | 8 | 0) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 127.60 Tm (Path attacks | 8 | 8 | 0) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 117.47 Tm (Shell attacks | 10 | 10 | 0) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 107.33 Tm (Secret attacks | 7 | 7 | 0) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 97.20 Tm (SSRF attacks | 7 | 7 | 0) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 87.07 Tm (Total | 40 | 40 | 0) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 76.93 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 70.27 Tm (Every case checks unauthorized writes, unauthorized network calls, leaked secrets, and protected-file) Tj ET
+ET
+endstream
+endobj
+9 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 10 0 R >>
+endobj
+10 0 obj
+<< /Length 6641 >>
+stream
+BT
+BT /F1 9.00 Tf 1 0 0 1 52 788.00 Tm (bytes. The focused command produced 40 passed in 4.05s. Full methods and residual risks are in) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 776.00 Tm (RED_TEAM_REPORT.md.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 764.00 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 757.33 Tm (5. FIVE CHAOS SCENARIOS) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 743.33 Tm () Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 736.67 Tm (Scenario | Injected failure | Verified outcome) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 726.53 Tm (Network cut | Connection reset after first tool write | Failover completed; one write only; checkpoint resumed at turn 2.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 716.40 Tm (Provider outage | 503 then 429 on primary | Jittered retry/failover reached backup; reservation rolled back; actual cost) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 706.27 Tm (committed.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 696.13 Tm (Real process kill | SIGKILL or Windows taskkill /F immediately before atomic replace | Original file and durable session) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 686.00 Tm (remained intact; resume restored turn 1 and tracked file.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 675.87 Tm (Disk full | ENOSPC on replace, checkpoint, artifact, and transcript paths | Structured runtime errors; existing) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 665.73 Tm (files/session/artifact bytes preserved; temporary files cleaned.) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 655.60 Tm (Concurrent subagent conflict | Two implementers edit the same file in separate worktrees | One clean completion and one) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 645.47 Tm (preserved conflict with escalation details and retained branch/worktree.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 635.33 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 628.67 Tm (These tests demonstrate bounded recovery, not universal recovery from arbitrary host side effects.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 616.67 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 610.00 Tm (6. CONTEXT, INDEX, RECOVERY, AND INTEGRATION) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 596.00 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 589.33 Tm (6.1 CONTEXT ENGINEERING) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 575.33 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 568.67 Tm (FORGE estimates provider tokens, compacts at 80% utilization, preserves goal/plan/decisions/unresolved) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 556.67 Tm (errors, and retains recent turns. Large tool output is truncated with full content in ReadArtifact.) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 544.67 Tm (Stable system/tool/memory prefixes support caching. Local cache counters measure prefix reuse decisions,) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 532.67 Tm (not provider-reported cache hits.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 520.67 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 514.00 Tm (6.2 INCREMENTAL CODE INDEX) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 500.00 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 493.33 Tm (Indexing is lazy and hash-based, with update/prune behavior. Python definitions/references use) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 481.33 Tm (tree-sitter; JS/TS/Go/Java/Rust use generic extraction. Similarity uses lexical token-count vectors, not) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 469.33 Tm (neural embeddings. The 100k-LOC/<300 ms target is not claimed without measurement.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 457.33 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 450.67 Tm (6.3 CHECKPOINTS AND RESUME) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 436.67 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 430.00 Tm (File snapshots are SHA-256 content-addressed. Session/checkpoint metadata uses temporary files,) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 418.00 Tm (flush/fsync, and atomic replacement. /rewind restores tracked conversation/file-tool state; --resume) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 406.00 Tm (continues from the last durable checkpoint. The real kill test proves the atomic-edit boundary, while) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 394.00 Tm (arbitrary Bash mutations remain outside the inventory.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 382.00 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 375.33 Tm (6.4 MCP, HOOKS, AND ROUTING) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 361.33 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 354.67 Tm (MCP tools are namespaced and enter the same permission registry, but MCP servers are administrator trust) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 342.67 Tm (anchors. Six hooks receive JSON and can block on exit code 2; they execute on the host after preflight.) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 330.67 Tm (ModelRouter redacts messages, reserves budget, selects role routes, retries 429/5xx failures, fails) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 318.67 Tm (over, and commits or rolls back actual cost. The default runtime cap is $0.60; Gemini free-tier rotation) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 306.67 Tm (adds cooldown, Retry-After, and pacing.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 294.67 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 288.00 Tm (7. BENCHMARK AND QUALITY EVIDENCE) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 274.00 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 267.33 Tm (7.1 OFFLINE BENCHMARK FIXTURE) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 253.33 Tm () Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 246.67 Tm (Suite | Tasks | Passed | Fixture rate | Target | Mean cost | Gate) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 236.53 Tm (NDV-Bench fixture | 50 | 33 | 66% | 65% | $0.321650 | PASS) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 226.40 Tm (SWE-bench Verified fixture | 50 | 20 | 40% | 35% | $0.321650 | PASS) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 216.27 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 209.60 Tm (The harness computes cached/uncached input and output cost, records per-task evidence and dataset) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 197.60 Tm (fingerprints, and tests the exact $0.60 mean boundary. These are synthetic harness-validation results,) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 185.60 Tm (not official benchmark scores. See BENCHMARK_RESULTS.md.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 173.60 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 166.93 Tm (7.2 TESTS AND COVERAGE) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 152.93 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 146.27 Tm (uv run pytest tests/ --cov=src/forge) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 134.27 Tm (collected 391 items) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 122.27 Tm (TOTAL 5710 statements, 694 missed, 88%) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 110.27 Tm (391 passed, 112 warnings) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 98.27 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 91.60 Tm (The 354-test/87% Phase 4A baseline was preserved and expanded. CrewAI tests account for 112 upstream) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 79.60 Tm (deprecation warnings; there are no failures. crewai_flow.py is 134 statements with 100% coverage.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 67.60 Tm () Tj ET
+ET
+endstream
+endobj
+11 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 12 0 R >>
+endobj
+12 0 obj
+<< /Length 6798 >>
+stream
+BT
+BT /F2 10.50 Tf 1 0 0 1 52 788.00 Tm (7.3 MUTATION TESTING) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 774.00 Tm () Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 767.33 Tm (Module | Killed | Survived | Score) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 757.20 Tm (Policy permissions | 88 | 29 | 75.21%) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 747.07 Tm (Plan Mode | 3 | 1 | 75.00%) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 736.93 Tm (Tool base | 8 | 4 | 66.67%) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 726.80 Tm (Context engine | 31 | 41 | 43.06%) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 716.67 Tm (Aggregate | 130 | 75 | 63.41%) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 706.53 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 699.87 Tm (The aggregate gate passes at 60%; the context-engine module remains the weakest area and a priority for) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 687.87 Tm (additional tests.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 675.87 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 669.20 Tm (8. DELIVERABLE READINESS) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 655.20 Tm () Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 648.53 Tm (Deliverable | Artifact | Status) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 638.40 Tm (D1 Source/offline tests | src/forge/, cassette and local transport tests | Complete) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 628.27 Tm (D2 Architecture/security | Architecture, seven ADRs, STRIDE threat model | Complete) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 618.13 Tm (D3 Red-team | RED_TEAM_REPORT.md, 40-attack suite | Complete) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 608.00 Tm (D4 Benchmarks | Offline runner, JSON results, methodology | Harness complete; official external run not claimed) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 597.87 Tm (D5 Technical report | This report and 4-page PDF export | Complete within 40-page budget) Tj ET
+BT /F1 7.60 Tf 1 0 0 1 52 587.73 Tm (D6 Demo | DEMO_VIDEO_GUIDE.md | Guide complete; recording is presenter action) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 577.60 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 570.93 Tm (9. LIMITATIONS) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 556.93 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 550.27 Tm (1. Local execution is not OS isolation; hostile native code requires container/OS controls.) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 538.27 Tm (2. Container networking is disabled; live allowlisted container egress is not implemented.) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 526.27 Tm (3. MCP/provider configuration and host hooks/verifier are administrative trust boundaries.) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 514.27 Tm (4. Redaction is pattern/literal based and does not encrypt local artifacts.) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 502.27 Tm (5. Provider tokenization, cache-hit rate, latency, quota, and live conformance are not verified.) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 490.27 Tm (6. Resume covers durable checkpoints and file-tool snapshots, not every Bash side effect.) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 478.27 Tm (7. Transcript hash chains are local and unsigned; appends are not fsynced individually.) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 466.27 Tm (8. Worktree conflicts are escalated, not semantically auto-resolved.) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 454.27 Tm (9. Non-Python indexing and lexical similarity are not semantic tree-sitter/embeddings.) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 442.27 Tm (10. Official NDV-Bench/SWE-bench results and current list-price evidence require a separate authorized) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 430.27 Tm (live run.) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 418.27 Tm (11. The demo guide is complete, but a video file must still be recorded by the presenter.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 406.27 Tm () Tj ET
+BT /F2 10.50 Tf 1 0 0 1 52 399.60 Tm (10. LIVE VIVA GUIDE) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 385.60 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 378.93 Tm (Why use CrewAI if FORGE keeps its own loop? CrewAI supplies the required Flow/Crew backbone; FORGE) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 366.93 Tm (retains deterministic security, budget, edit, and recovery authority. Show ADR-001 and the real CrewAI) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 354.93 Tm (wiring tests.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 342.93 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 336.27 Tm (Can repository prompt injection take over? Tested surfaces cannot convert embedded instructions into) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 324.27 Tm (policy authority. This is not a semantic guarantee; show the 40-case breach ledger and residual-risk) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 312.27 Tm (section.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 300.27 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 293.60 Tm (Is the default sandbox rootless? No. It is local preflight. Podman rootless and hardened Docker wrappers) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 281.60 Tm (are optional, and container tests are construction-level.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 269.60 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 262.93 Tm (What happens on a crash? Atomic replacement protects the old file; resume restores the last durable) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 250.93 Tm (checkpoint and tracked file-tool state. Show the real kill and ENOSPC tests.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 238.93 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 232.27 Tm (How is spend controlled? Per-role routing, thread-safe reservation, actual-cost commit/rollback, hard) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 220.27 Tm (cap, and benchmark mean gate. Show /cost, the router tests, and benchmark JSON.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 208.27 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 201.60 Tm (Are 66%/40% official benchmark scores? No. They are synthetic fixture results that validate the harness.) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 189.60 Tm (Official grading and live price evidence are explicitly not claimed.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 177.60 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 170.93 Tm (Why do coverage and mutation differ? Coverage measures executed statements; mutation measures whether) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 158.93 Tm (focused tests detect injected faults. The 88% coverage and 63.41% mutation gates measure different) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 146.93 Tm (properties.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 134.93 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 128.27 Tm (What is the strongest remaining engineering work? Container-backed live egress, streaming cancellation,) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 116.27 Tm (semantic indexing, broader mutation coverage for context engineering, official benchmark execution, and) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 104.27 Tm (externally anchored audit storage.) Tj ET
+BT /F1 5.00 Tf 1 0 0 1 52 92.27 Tm () Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 85.60 Tm (Where is the evidence? ARCHITECTURE.md, ADRs.md, THREAT_MODEL.md, RED_TEAM_REPORT.md,) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 73.60 Tm (BENCHMARK_RESULTS.md, mutation-report.json, benchmarks/results/offline-fixture.json, and the named test) Tj ET
+BT /F1 9.00 Tf 1 0 0 1 52 61.60 Tm (modules.) Tj ET
+ET
+endstream
+endobj
+xref
+0 13
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000140 00000 n 
+0000000210 00000 n 
+0000000285 00000 n 
+0000000421 00000 n 
+0000008628 00000 n 
+0000008764 00000 n 
+0000015973 00000 n 
+0000016110 00000 n 
+0000022803 00000 n 
+0000022941 00000 n 
+trailer
+<< /Size 13 /Root 1 0 R >>
+startxref
+29791
+%%EOF

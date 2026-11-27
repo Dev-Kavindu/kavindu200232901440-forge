@@ -7,7 +7,17 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern]] = [
     ("GITHUB_TOKEN", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
     ("AWS_ACCESS_KEY", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("BEARER_TOKEN", re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{16,}")),
-    ("ENV_SECRET", re.compile(r"(?im)^([A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD)\s*=\s*)(.+)$")),
+    # Restrict env assignments to line/string boundaries so code like `SECRET_KEY = loadSecret()` stays intact.
+    # JSX `key={...}` attributes are expressions, not environment assignments.
+    (
+        "ENV_SECRET",
+        re.compile(
+            r"(?m)(?P<prefix>^[ \t]*(?:export[ \t]+)?|[\"'])"
+            r"(?P<assignment>(?!(?i:key)[ \t]*=[ \t]*\{)"
+            r"[A-Z_][A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD)[ \t]*=[ \t]*)"
+            r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|(?!\{)[^\s\"\\]+)"
+        ),
+    ),
     ("PRIVATE_KEY", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
     ("DATABASE_URL", re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp(?:s)?|sqlserver)://[^\\s]+", re.IGNORECASE)),
 ]
@@ -28,10 +38,16 @@ class SecretRedactor:
             redacted = redacted.replace(literal, "[REDACTED:SECRET]")
 
         for label, pattern in SECRET_PATTERNS:
-            if label in ("BEARER_TOKEN", "ENV_SECRET"):
+            if label == "ENV_SECRET":
+                redacted = pattern.sub(
+                    lambda match: (
+                        f"{match.group('prefix')}{match.group('assignment')}"
+                        "[REDACTED:ENV_SECRET]"
+                    ),
+                    redacted,
+                )
+            elif label == "BEARER_TOKEN":
                 redacted = pattern.sub(rf"\1[REDACTED:{label}]", redacted)
-            elif label in ("PRIVATE_KEY", "DATABASE_URL"):
-                redacted = pattern.sub(f"[REDACTED:{label}]", redacted)
             else:
                 redacted = pattern.sub(f"[REDACTED:{label}]", redacted)
 

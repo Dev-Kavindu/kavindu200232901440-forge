@@ -1,6 +1,6 @@
 # FORGE Maintainer and Agent Guide
 
-FORGE is a custom Python autonomous software engineering agent platform. It uses eight decoupled layers and does not require the legacy CrewAI runtime.
+FORGE is a custom Python autonomous software engineering agent platform. It uses eight decoupled layers and an opt-in CrewAI `Flow`/`Crew` phase backbone; the existing `ForgeRuntime.run()` execution path remains the default.
 
 ## Setup
 
@@ -25,7 +25,7 @@ The implementation follows the architecture in `docs/ARCHITECTURE.md`:
 7. **Sandbox & Worktrees** - `src/forge/sandbox/`
 8. **State & Telemetry** - `src/forge/state/`
 
-Runtime composition is implemented in `src/forge/runtime.py`. Changes should preserve the layer boundaries and use the existing Pydantic models and `ToolResult` structures.
+Runtime composition is implemented in `src/forge/runtime.py`. Changes should preserve the layer boundaries and use the existing Pydantic models and `ToolResult` structures. CrewAI constructs phases only: real model calls, tools, edits, permissions, budgets, compaction, verification, and checkpoints remain FORGE-owned (`docs/ADRs.md`, ADR-001).
 
 ## Working Rules
 
@@ -35,13 +35,14 @@ Runtime composition is implemented in `src/forge/runtime.py`. Changes should pre
 - Preserve offline test behavior and structured error results.
 - Add focused tests for behavior changes.
 - Do not add real credentials to source, documentation, fixtures, or commits.
+- Preserve fail-closed behavior for local sandbox preflight and outbound secret redaction. Do not describe local preflight as OS isolation or MCP/provider endpoints as sandbox-allowlisted.
 
 ## Validation
 
 Run the complete offline suite and coverage report:
 
 ```bash
-uv run pytest --cov=src/forge
+uv run pytest tests/ --cov=src/forge
 ```
 
 For missing-line detail:
@@ -50,4 +51,4 @@ For missing-line detail:
 uv run pytest --cov=src/forge --cov-report=term-missing
 ```
 
-The required quality baseline is 85 tests passing and at least 88% statement coverage.
+The required quality baseline is every collected test passing, zero failures, and statement coverage above 85%. Run `uv run pytest tests/test_red_team_40_attacks.py -q` after security-boundary changes. See `docs/RED_TEAM_REPORT.md`, `docs/BENCHMARK_RESULTS.md`, and `docs/TECHNICAL_REPORT.md` for Phase 4B evidence.

@@ -6,7 +6,7 @@ import threading
 import tempfile
 import os
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
 from .base import ToolResult
@@ -83,8 +83,24 @@ class SearchAndTodoToolSet:
     def _resolve_dir(self, raw_path: Optional[str]) -> Path:
         if not raw_path:
             return self.workspace_root
+        if os.name != "nt" and (PureWindowsPath(raw_path).drive or raw_path.startswith("\\")):
+            raise PermissionError(f"Search path is outside workspace: {raw_path}")
         p = Path(raw_path)
-        return p.resolve() if p.is_absolute() else (self.workspace_root / p).resolve()
+        resolved = p.resolve() if p.is_absolute() else (self.workspace_root / p).resolve()
+        try:
+            resolved.relative_to(self.workspace_root)
+        except ValueError:
+            raise PermissionError(f"Search path is outside workspace: {raw_path}")
+        return resolved
+
+    @staticmethod
+    def _outside_workspace_result(raw_path: Optional[str]) -> ToolResult:
+        return ToolResult(
+            ok=False,
+            error_code="PATH_OUTSIDE_WORKSPACE",
+            error_message=f"Refused search path outside workspace: {raw_path}",
+            next_action="Use a path contained within the workspace root.",
+        )
 
     def _is_ignored(self, path: Path) -> bool:
         try:
@@ -94,7 +110,10 @@ class SearchAndTodoToolSet:
         return any(part in DEFAULT_IGNORES for part in rel_parts)
 
     def glob(self, params: GlobInput) -> ToolResult:
-        base = self._resolve_dir(params.path)
+        try:
+            base = self._resolve_dir(params.path)
+        except PermissionError:
+            return self._outside_workspace_result(params.path)
         if not base.exists():
             return ToolResult(
                 ok=False,
@@ -112,7 +131,10 @@ class SearchAndTodoToolSet:
         return ToolResult(ok=True, output={"count": len(matches), "files": matches})
 
     def grep(self, params: GrepInput) -> ToolResult:
-        target = self._resolve_dir(params.path)
+        try:
+            target = self._resolve_dir(params.path)
+        except PermissionError:
+            return self._outside_workspace_result(params.path)
         if not target.exists():
             return ToolResult(
                 ok=False,

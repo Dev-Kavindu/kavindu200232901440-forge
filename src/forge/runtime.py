@@ -1,29 +1,62 @@
 import json
 import os
+import re
 import sys
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from forge.cli.commands_and_skills import LazySkillRegistry, SlashCommandManager
-from forge.context.engine import ContextEngine, ToolOutputStore
-from forge.context.engine import CompactionState
+from forge.cli.commands_and_skills import (
+    LazySkillRegistry,
+    LoadSkillInput,
+    SkillToolSet,
+    SlashCommandManager,
+)
+from forge.cli.git_ops import SafeGitIntegration
+from forge.context.engine import (
+    ArtifactToolSet,
+    CompactionState,
+    ContextEngine,
+    ReadArtifactInput,
+    ToolOutputStore,
+)
 from forge.config_store import GlobalConfigStore
-from forge.mcp.mcp_bridge import MCPServer
+from forge.mcp.mcp_bridge import MCPClient, MCPServer, load_mcp_server_configs
 from forge.memory.code_index import CodeIndex, SymbolSearchInput
 from forge.memory.forge_md import ForgeMemoryManager
 from forge.orchestrator.loop import AgenticLoop, LoopLimits, LoopRunResult, ModelCallable, ModelTurnResponse
 from forge.orchestrator.model_router import CostMeter, ModelRouter, ProviderConfig
+from forge.orchestrator.plan_mode import ExecutionPlan, PlanModeController, PlanReviewResult
 from forge.orchestrator.providers import GeminiProviderAdapter, OpenAIProviderAdapter
-from forge.orchestrator.subagents import SubagentScheduler, load_subagents
-from forge.orchestrator.verifier import SelfVerificationEngine
-from forge.policy.hooks import HookRunner
+from forge.orchestrator.subagents import (
+    DelegateSubagentInput,
+    SubagentScheduler,
+    SubagentTask,
+    build_delegate_subagent_input,
+    load_subagents,
+)
+from forge.orchestrator.verifier import SelfVerificationEngine, VerificationReport
+from forge.policy.hooks import HookEvent, HookRunner, load_hook_runner
 from forge.policy.permissions import PermissionEngine, PermissionMode, PermissionRuleSet
 from forge.policy.redactor import SecretRedactor
+from forge.sandbox.container import ExecutionSandbox, SandboxConfig
 from forge.sandbox.worktrees import GitWorktreeManager
 from forge.state.checkpoints import CheckpointManager, SessionState
 from forge.state.telemetry import TelemetryTracer, TranscriptRecorder
-from forge.tools.bash_tool import BashInput, PersistentBashTool
+from forge.tools.base import ToolResult
+from forge.tools.bash_tool import (
+    BASH_PACKAGE_MANAGER_GUIDANCE,
+    BashInput,
+    BashJobStatusInput,
+    PersistentBashTool,
+)
+from forge.tools.git_tools import (
+    GitBranchInput,
+    GitCommitInput,
+    GitCreatePRInput,
+    GitDraftPRInput,
+    GitToolSet,
+)
 from forge.tools.file_tools import (
     EditInput,
     FileToolSet,
@@ -31,7 +64,9 @@ from forge.tools.file_tools import (
     ReadInput,
     WriteInput,
 )
+from forge.tools.notebook_tools import NotebookEditInput, NotebookExecuteInput, NotebookToolSet
 from forge.tools.registry import ToolRegistry
+from forge.tools.web_fetch import WebFetchInput, WebFetchTool
 from forge.tools.search_tools import (
     DEFAULT_IGNORES,
     GlobInput,
@@ -88,10 +123,17 @@ class ForgeRuntime:
         model: Optional[str] = None,
         status_callback: Optional[Callable[[str], None]] = None,
         config_store: Optional[GlobalConfigStore] = None,
+        auto_verify: Optional[bool] = None,
+        web_allowed_hosts: Optional[list[str]] = None,
+        sandbox: Optional[ExecutionSandbox] = None,
     ) -> None:
         self.workspace_root = Path(workspace_root or Path.cwd()).resolve()
         self.session_id = session_id or uuid.uuid4().hex
         self.dry_run = dry_run
+        self.auto_verify = auto_verify
+        self.last_verification_report: Optional[VerificationReport] = None
+        self._active_goal: str = ""
+        self._key_decisions: list[str] = []
         self.status_callback = status_callback
         self.active_provider: Optional[str] = "dry-run" if dry_run else None
         self.active_model: str = "offline" if dry_run else ""
@@ -104,38 +146,100 @@ class ForgeRuntime:
         resolved_extra_secrets.extend(
             key for key in self._resolved_api_keys_from_env_workspace().values() if key
         )
+        e2b_api_key = os.getenv("E2B_API_KEY") or self.workspace_env.get("E2B_API_KEY")
+        if e2b_api_key and not e2b_api_key.strip().lower().startswith("your-"):
+            resolved_extra_secrets.append(e2b_api_key.strip())
         if redactor is None:
             self.redactor = SecretRedactor(extra_secrets=resolved_extra_secrets)
         else:
             existing = list(getattr(redactor, "extra_secrets", []))
             redactor.extra_secrets = list(dict.fromkeys(existing + resolved_extra_secrets))
             self.redactor = redactor
-        self.hook_runner = hook_runner or HookRunner()
+        self.hook_runner = (
+            hook_runner
+            if hook_runner is not None
+            else load_hook_runner(self.workspace_root)
+        )
 
         project_rules = permission_rules
         self.permissions = PermissionEngine(
             mode=permission_mode,
             project_rules=project_rules,
+            workspace_root=self.workspace_root,
         )
         self.registry = ToolRegistry(self.permissions, hook_runner=self.hook_runner)
+        configured_web_hosts = web_allowed_hosts
+        if configured_web_hosts is None and os.getenv("FORGE_WEB_ALLOWED_HOSTS") is not None:
+            configured_web_hosts = [host.strip() for host in os.getenv("FORGE_WEB_ALLOWED_HOSTS", "").split(",") if host.strip()]
+        sandbox_backend = (os.getenv("FORGE_SANDBOX_BACKEND") or self.workspace_env.get("FORGE_SANDBOX_BACKEND") or "local").strip().lower()
+        e2b_template = e2b_timeout = e2b_fallback = None
+        if sandbox is None and sandbox_backend == "e2b":
+            e2b_template = os.getenv("E2B_TEMPLATE") or self.workspace_env.get("E2B_TEMPLATE")
+            e2b_timeout = os.getenv("E2B_TIMEOUT_SEC") or self.workspace_env.get("E2B_TIMEOUT_SEC")
+            e2b_fallback = os.getenv("FORGE_E2B_FALLBACK") or self.workspace_env.get("FORGE_E2B_FALLBACK")
+        self.sandbox = sandbox or ExecutionSandbox(
+            SandboxConfig(
+                self.workspace_root,
+                allowlist=configured_web_hosts or (),
+                backend=sandbox_backend,
+                e2b_api_key=e2b_api_key,
+                e2b_template=e2b_template,
+                e2b_timeout_sec=e2b_timeout,
+                e2b_fallback_backend=e2b_fallback,
+            )
+        )
+        self.sandbox.redactor = self.redactor
+        self.hook_runner.sandbox = self.sandbox
+        self.context = ContextEngine(output_store=ToolOutputStore(store_dir=self.workspace_root / ".forge" / "artifacts"))
+        self.memory = ForgeMemoryManager(self.repo_root)
+        self.code_index = CodeIndex(self.workspace_root)
 
-        self.file_tools = FileToolSet(self.workspace_root)
-        self.registry.register("Read", "Read a text file.", ReadInput, self.file_tools.read, lambda p: p.path)
+        self.file_tools = FileToolSet(self.workspace_root, on_change=self.code_index.update_file)
+        self.registry.register("Read", "Read text, images, notebooks, PDF, or DOCX files. Prefer offset/limit for targeted line ranges.", ReadInput, self.file_tools.read, lambda p: p.path)
         self.registry.register("Write", "Create or replace a text file.", WriteInput, self.file_tools.write, lambda p: p.path)
         self.registry.register("Edit", "Apply one exact text edit.", EditInput, self.file_tools.edit, lambda p: p.path)
         self.registry.register("MultiEdit", "Apply multiple exact text edits atomically.", MultiEditInput, self.file_tools.multi_edit, lambda p: p.path)
 
-        self.bash = PersistentBashTool(self.workspace_root)
-        self.registry.register("Bash", "Run a shell command.", BashInput, self.bash.run, lambda p: p.command)
+        self.notebook_tools = NotebookToolSet(
+            self.workspace_root,
+            tracker=self.file_tools.tracker,
+            on_change=self.code_index.update_file,
+            sandbox=self.sandbox,
+        )
+        self.registry.register("NotebookEdit", "Atomically edit, insert, or delete a notebook cell.", NotebookEditInput, self.notebook_tools.edit, lambda p: p.path)
+        self.registry.register("NotebookExecute", "Execute notebook code cells in a subprocess.", NotebookExecuteInput, self.notebook_tools.execute, lambda p: p.path)
+
+        self.bash = PersistentBashTool(self.workspace_root, confine_to_workspace=True, sandbox=self.sandbox)
+        self.registry.register(
+            "Bash",
+            f"Run a shell command. {BASH_PACKAGE_MANAGER_GUIDANCE}",
+            BashInput,
+            self.bash.run,
+            lambda p: p.command,
+        )
+        self.registry.register("BashJobStatus", "Poll or stop a background Bash job.", BashJobStatusInput, self.bash.job_status, lambda p: f"{p.action}:{p.job_id}")
+
+        self.web_fetch = WebFetchTool(allowed_hosts=configured_web_hosts)
+        self.registry.register("WebFetch", "Fetch an allowlisted web resource as untrusted content.", WebFetchInput, self.web_fetch.fetch, lambda p: p.url)
 
         self.search_tools = SearchAndTodoToolSet(self.workspace_root)
         self.registry.register("Glob", "Find files using a glob pattern.", GlobInput, self.search_tools.glob, lambda p: p.path or str(self.workspace_root))
         self.registry.register("Grep", "Search file contents.", GrepInput, self.search_tools.grep, lambda p: p.path or str(self.workspace_root))
         self.registry.register("TodoWrite", "Update the live task list.", TodoWriteInput, self.search_tools.todo_write, lambda p: "plan")
+        self.plan_controller = PlanModeController(
+            self.permissions,
+            self.search_tools,
+            execution_mode=permission_mode if permission_mode != PermissionMode.PLAN else PermissionMode.ASK,
+        )
 
-        self.context = ContextEngine(output_store=ToolOutputStore(store_dir=self.workspace_root / ".forge" / "artifacts"))
-        self.memory = ForgeMemoryManager(self.repo_root)
-        self.code_index = CodeIndex(self.workspace_root)
+        self.artifact_tools = ArtifactToolSet(self.context.output_store)
+        self.registry.register(
+            "ReadArtifact",
+            "Retrieve a truncated tool output by artifact_id only when its preview is insufficient; prefer targeted source reads.",
+            ReadArtifactInput,
+            self.artifact_tools.read,
+            lambda p: p.artifact_id,
+        )
         self.registry.register(
             "SymbolSearch",
             "Find function/class definitions, references, or semantically relevant files.",
@@ -144,16 +248,39 @@ class ForgeRuntime:
             lambda p: p.query,
         )
         self.worktrees = GitWorktreeManager(self.repo_root)
-        self.checkpoints = CheckpointManager(self.repo_root, session_id=self.session_id)
-        self.transcript = TranscriptRecorder(
-            self.repo_root / ".forge" / "transcripts" / f"{self.session_id}.jsonl",
-            session_id=self.session_id,
+        self.git = SafeGitIntegration(self.repo_root)
+        self.git_tools = GitToolSet(self.repo_root, self.git)
+        self.registry.register("GitBranch", "Create a new local Git branch.", GitBranchInput, self.git_tools.branch, lambda p: p.branch_name)
+        self.registry.register("GitCommit", "Commit workspace changes with an optional generated message.", GitCommitInput, self.git_tools.commit, lambda p: p.message or "generated")
+        self.registry.register("GitDraftPR", "Build a safe draft pull-request command.", GitDraftPRInput, self.git_tools.draft_pr, lambda p: p.title)
+        self.registry.register(
+            "GitCreatePR",
+            "Preview or create a GitHub pull request with gh after explicit approval; never force-pushes.",
+            GitCreatePRInput,
+            self.git_tools.create_pr,
+            lambda p: p.title,
         )
-        self.telemetry = TelemetryTracer(recorder=self.transcript)
-        self.verifier = SelfVerificationEngine(self.repo_root)
+        self.checkpoints = CheckpointManager(self.repo_root, session_id=self.session_id)
+        self._bind_session_recording()
+        self.verifier = SelfVerificationEngine(self.repo_root, sandbox=self.sandbox)
+        if self.auto_verify is None:
+            self.auto_verify = bool(self.verifier.commands) and not self.dry_run
         self.slash_commands = SlashCommandManager(self.repo_root / ".forge" / "commands")
         self.skills = LazySkillRegistry(self.repo_root / ".forge" / "skills")
+        self.skill_tools = SkillToolSet(self.skills)
+        self.registry.register(
+            "LoadSkill",
+            "Load the full instructions for an available skill by name.",
+            LoadSkillInput,
+            self.skill_tools.load,
+            lambda p: p.skill_name,
+        )
         self.mcp_server = MCPServer(self.registry)
+        self.mcp_clients: dict[str, MCPClient] = {}
+        self.mcp_tool_names: list[str] = []
+        self.mcp_errors: dict[str, str] = {}
+        self.mcp_server_configs = load_mcp_server_configs(self.workspace_root)
+        self._configure_mcp_servers()
 
         self.subagent_specs = load_subagents(self.repo_root / ".forge" / "agents")
         self.approval_callback = approval_callback
@@ -275,9 +402,152 @@ class ForgeRuntime:
                 self.active_provider = resolved_provider
                 self.active_model = config.model
 
+        self.subagent_scheduler = SubagentScheduler(
+            self.subagent_specs,
+            model_factory=lambda model: self.build_model_callable(),
+            registry_factory=self._build_subagent_registry,
+            worktree_manager=self.worktrees,
+            approval_callback=self.approval_callback,
+            model_router=self.model_router,
+            telemetry=self.telemetry,
+            transcript=self.transcript,
+            sandbox_factory=self.sandbox.for_workspace,
+        )
+        if self.subagent_specs:
+            delegate_input = build_delegate_subagent_input(self.subagent_specs)
+            allowed_subagents = ", ".join(f"`{name}`" for name in sorted(self.subagent_specs))
+            self.registry.register(
+                "DelegateSubagent",
+                (
+                    "Delegate an isolated task to a configured .forge/agents subagent and return its summary. "
+                    f"Allowed agent_name values: {allowed_subagents}."
+                ),
+                delegate_input,
+                self._delegate_subagent,
+                lambda p: f"{p.agent_name}:{p.goal}",
+            )
+
+        session_start = self.hook_runner.trigger(HookEvent.SESSION_START, {
+            "session_id": self.session_id,
+            "workspace": str(self.workspace_root),
+            "provider": self.active_provider,
+            "model": self.active_model,
+        })
+        if session_start.blocked:
+            raise PermissionError(
+                session_start.feedback or "SessionStart hook blocked the session."
+            )
+
     @property
     def repo_root(self) -> Path:
         return self.workspace_root
+
+    @property
+    def crewai(self) -> Any:
+        """Lazily construct the CrewAI backbone without changing normal startup."""
+        backbone = getattr(self, "_crewai_backbone", None)
+        if backbone is None:
+            from forge.orchestrator.crewai_flow import CrewAIBackbone
+
+            backbone = CrewAIBackbone(self)
+            self._crewai_backbone = backbone
+        return backbone
+
+    def build_crewai_flow(self) -> Any:
+        """Build a CrewAI Flow that delegates execution to this FORGE runtime."""
+        return self.crewai.build_flow()
+
+    def _bind_session_recording(self) -> None:
+        self.transcript = TranscriptRecorder(
+            self.repo_root / ".forge" / "transcripts" / f"{self.session_id}.jsonl",
+            session_id=self.session_id,
+        )
+        self.telemetry = TelemetryTracer(recorder=self.transcript, redactor=self.redactor)
+        self.registry.telemetry = self.telemetry
+        if hasattr(self, "subagent_scheduler"):
+            self.subagent_scheduler.telemetry = self.telemetry
+            self.subagent_scheduler.transcript = self.transcript
+
+    def _build_subagent_registry(self, spec) -> ToolRegistry:
+        """Create a fresh, role-filtered registry while retaining configured extensions."""
+        registry = ToolRegistry(
+            self.permissions,
+            hook_runner=self.hook_runner,
+            telemetry=self.telemetry,
+        )
+        allowed = set(spec.tools)
+        for name, tool in self.registry._tools.items():
+            if name == "DelegateSubagent":
+                continue
+            if not allowed or name in allowed:
+                registry.register(
+                    name,
+                    tool.description,
+                    tool.input_model,
+                    tool.handler,
+                    tool.target_extractor,
+                )
+        return registry
+
+    def _delegate_subagent(self, params: DelegateSubagentInput) -> ToolResult:
+        result = self.subagent_scheduler.run_one(
+            SubagentTask(agent_name=params.agent_name, goal=params.goal),
+            limits=LoopLimits(max_turns=params.max_turns),
+        )
+        output = {
+            "agent_name": result.agent_name,
+            "status": result.status,
+            "summary": result.summary,
+            "turns_used": result.turns_used,
+            "total_tokens": result.total_tokens,
+            "total_cost_usd": result.total_cost_usd,
+            "worktree_path": str(result.worktree_path) if result.worktree_path is not None else None,
+            "branch_name": result.branch_name,
+            "conflicts": result.conflicts,
+            "merge_details": result.merge_details,
+            "escalation_required": result.escalation_required,
+        }
+        if result.status == "completed":
+            return ToolResult(ok=True, output=output)
+        return ToolResult(
+            ok=False,
+            output=output,
+            error_code=f"SUBAGENT_{result.status.upper()}",
+            error_message=result.summary,
+            next_action=(
+                "Resolve the preserved merge conflict before retrying."
+                if result.escalation_required
+                else "Inspect the subagent summary and choose a permitted alternative."
+            ),
+        )
+
+    def _configure_mcp_servers(self) -> None:
+        """Connect configured MCP servers and register permission-checked remote tools."""
+        for name, config in self.mcp_server_configs.items():
+            client = MCPClient(
+                server_name=name,
+                transport=config.transport,
+                command=config.command,
+                url=config.url,
+                headers=config.headers,
+                env=config.env,
+                bearer_token=config.bearer_token,
+                timeout_seconds=config.timeout_seconds,
+            )
+            try:
+                client.connect()
+                names = client.register_into(self.registry)
+            except (RuntimeError, OSError, ValueError, KeyError) as error:
+                self.mcp_errors[name] = str(error)
+                client.close()
+                continue
+            self.mcp_clients[name] = client
+            self.mcp_tool_names.extend(names)
+
+    def close_mcp_clients(self) -> None:
+        for client in self.mcp_clients.values():
+            client.close()
+        self.mcp_clients.clear()
 
     def _load_workspace_env(self) -> dict[str, str]:
         env_path = self.workspace_root / ".env"
@@ -513,11 +783,66 @@ class ForgeRuntime:
             available["dry-run"] = ["offline"]
         return available
 
+    def _build_compaction_state(self, messages: list[dict[str, Any]]) -> CompactionState:
+        """Build compaction state from the live goal, plan, decisions, and tool errors."""
+        active_plan = self.plan_controller.active_plan
+        goal = active_plan.goal if active_plan is not None else self._active_goal
+        if not goal:
+            goal = next(
+                (str(message.get("content") or "") for message in messages if message.get("role") == "user"),
+                "",
+            )
+
+        if active_plan is not None:
+            plan = [f"{step.id}: {step.description}" for step in active_plan.steps]
+        else:
+            plan = [
+                f"{todo.status}: {todo.content}"
+                for todo in self.search_tools.get_todos()
+                if todo.status != "completed"
+            ]
+
+        decisions = list(self._key_decisions)
+        if active_plan is not None and active_plan.summary:
+            decision = f"Approved plan: {active_plan.summary}"
+            if decision not in decisions:
+                decisions.append(decision)
+
+        unresolved: dict[str, str] = {}
+        for message in messages:
+            if message.get("role") != "tool":
+                continue
+            try:
+                payload = json.loads(message.get("content", ""))
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(payload, dict) or "ok" not in payload:
+                continue
+            tool_name = str(message.get("name") or "tool")
+            if payload["ok"]:
+                unresolved.pop(tool_name, None)
+            else:
+                detail = payload.get("error_message") or payload.get("error_code") or "Tool call failed."
+                unresolved[tool_name] = f"{tool_name}: {detail}"
+
+        return CompactionState(
+            goal=goal,
+            plan=plan,
+            decisions=decisions,
+            unresolved_errors=list(unresolved.values()),
+        )
+
     def _build_static_system_prompt(self) -> str:
         lines = [
             "You are FORGE, an autonomous software engineering agent.",
-            "Efficiency rules: Batch independent Read calls in a single turn. Do not re-read unchanged files or run redundant ls/dir/Glob commands when paths are already listed below.",
+            "Efficiency rules: Batch independent Read calls. Use Read offset (zero-based) and limit for only the needed lines; reuse cached or earlier output instead of re-reading files or full artifacts.",
+            "Build/type/lint recovery: Diagnose from compiler stdout/stderr file, line, and message. Read a small surrounding range with offset/limit, apply an exact Edit, then rerun the failed command; do not dump whole files.",
+            BASH_PACKAGE_MANAGER_GUIDANCE,
         ]
+
+        skill_index = self.skills.get_index_prompt()
+        if skill_index:
+            lines.append(skill_index)
 
         # 1. OS / Shell awareness
         if sys.platform == "win32":
@@ -573,9 +898,17 @@ class ForgeRuntime:
             suffix = "\n... (truncated)" if len(repo_files) >= 45 else ""
             lines.append("Workspace files:\n" + "\n".join(repo_files) + suffix)
 
+        if self.permissions.mode == PermissionMode.PLAN:
+            lines.append(
+                "Plan Mode is active: explore with read-only tools only. Do not write files, "
+                "run Bash, or update todos. Finish with one JSON object matching "
+                "{\"goal\": \"...\", \"summary\": \"...\", \"steps\": "
+                "[{\"id\": \"1\", \"description\": \"...\"}]} and make no tool calls."
+            )
+
         return "\n\n".join(lines)
 
-    def build_model_callable(self) -> ModelCallable:
+    def build_model_callable(self, role: str = "default") -> ModelCallable:
         def model_callable(messages: list[dict[str, Any]], tool_schemas: list[dict[str, Any]]) -> ModelTurnResponse:
             memory_context = self.memory.load_hierarchy()
             cache_messages = self.context.build_cache_friendly_messages(
@@ -587,16 +920,70 @@ class ForgeRuntime:
             if self.context.should_compact(cache_messages):
                 cache_messages = self.context.compact(
                     cache_messages,
-                    state=CompactionState(
-                        goal=cache_messages[-1].get("content", "") if cache_messages else "",
-                    ),
+                    state=self._build_compaction_state(cache_messages),
                 )
             with self.telemetry.start_span("model.call", {"provider": "routed"}):
-                provider_name, response = self.model_router.call("default", cache_messages, tool_schemas)
-                self.transcript.record("model_call", {"provider": provider_name})
+                provider_name, response = self.model_router.call(role, cache_messages, tool_schemas)
+                self.transcript.record("model_call", {
+                    "provider": provider_name,
+                    "role": role,
+                    "input_tokens": response.input_tokens,
+                    "output_tokens": response.output_tokens,
+                    "cost_usd": response.cost_usd,
+                    "hard_cap_usd": self.model_router.cost_meter.hard_cap_usd,
+                })
                 return response
 
         return model_callable
+
+    def enter_plan_mode(self) -> None:
+        if self.permissions.mode != PermissionMode.PLAN:
+            self.plan_controller.execution_mode = self.permissions.mode
+        self.plan_controller.enter_plan_mode()
+
+    @staticmethod
+    def parse_execution_plan(content: str) -> ExecutionPlan:
+        text = content.strip()
+        if not text:
+            raise ValueError("The model did not provide an execution plan.")
+        fenced = re.search(r"```(?:json)?\s*(.*?)\s*```", text, flags=re.IGNORECASE | re.DOTALL)
+        if fenced:
+            text = fenced.group(1).strip()
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            start, end = text.find("{"), text.rfind("}")
+            if start < 0 or end < start:
+                raise ValueError("The model response does not contain a JSON execution plan.")
+            try:
+                payload = json.loads(text[start:end + 1])
+            except json.JSONDecodeError as err:
+                raise ValueError("The model response contains invalid plan JSON.") from err
+        try:
+            return ExecutionPlan.model_validate(payload)
+        except ValueError as err:
+            raise ValueError(f"The model response is not a valid execution plan: {err}") from err
+
+    def submit_plan(
+        self,
+        plan: ExecutionPlan,
+        review_callback: Callable[[ExecutionPlan], PlanReviewResult],
+    ) -> PlanReviewResult:
+        return self.plan_controller.submit_plan(plan, review_callback)
+
+    def _save_loop_checkpoint(
+        self,
+        messages: list[dict[str, Any]],
+        touched_files: list[str],
+    ) -> None:
+        for changed_path in self.bash.take_workspace_changes():
+            if changed_path not in touched_files:
+                touched_files.append(changed_path)
+        self.checkpoints.save_checkpoint(
+            turn=self.checkpoints.current_turn + 1,
+            messages=messages,
+            touched_files=touched_files,
+        )
 
     def create_loop(self, limits: Optional[LoopLimits] = None) -> AgenticLoop:
         return AgenticLoop(
@@ -606,36 +993,116 @@ class ForgeRuntime:
             bash_tool=self.bash,
             approval_callback=self.approval_callback,
             output_store=self.context.output_store,
+            checkpoint_callback=self._save_loop_checkpoint,
+            hook_runner=self.hook_runner,
+            telemetry=self.telemetry,
+            transcript=self.transcript,
         )
 
     def resume(self, session_id: str) -> tuple[CheckpointManager, SessionState]:
         manager, state = CheckpointManager.resume(self.repo_root, session_id)
         self.checkpoints = manager
         self.session_id = session_id
+        self._bind_session_recording()
         return manager, state
+
+    def run_with_crewai(
+        self,
+        prompt: str,
+        limits: Optional[LoopLimits] = None,
+        resume_session_id: Optional[str] = None,
+        auto_verify: Optional[bool] = None,
+        initial_messages: Optional[list[dict[str, Any]]] = None,
+    ) -> LoopRunResult:
+        """Run the CrewAI phase Flow while preserving FORGE's result contract."""
+        state = self.crewai.run(
+            prompt,
+            limits=limits,
+            resume_session_id=resume_session_id,
+            auto_verify=auto_verify,
+            initial_messages=initial_messages,
+        )
+        payload = state.get("result")
+        if not isinstance(payload, dict):
+            raise RuntimeError("CrewAI flow completed without a FORGE execution result.")
+        result = LoopRunResult(**payload)
+        if state.get("status") == "verification_failed" and result.status == "completed":
+            result.status = "verification_failed"
+            result.stop_reason = "VERIFICATION_FAILED"
+        return result
 
     def run(
         self,
         prompt: str,
         limits: Optional[LoopLimits] = None,
         resume_session_id: Optional[str] = None,
+        auto_verify: Optional[bool] = None,
+        initial_messages: Optional[list[dict[str, Any]]] = None,
     ) -> LoopRunResult:
-        initial_messages: Optional[list[dict[str, Any]]] = None
         if resume_session_id:
             _, state = self.resume(resume_session_id)
             initial_messages = state.messages
+        self._active_goal = prompt
         loop = self.create_loop(limits)
+        checkpoint_turn_before = self.checkpoints.current_turn
         with self.telemetry.start_span("forge.run", {"prompt": prompt, "session_id": self.session_id}):
             result = loop.run(
                 user_goal=prompt,
                 initial_messages=initial_messages,
                 cancel_event=None,
             )
-        self.checkpoints.save_checkpoint(
-            turn=max(1, result.turns_used),
-            messages=result.messages,
-            touched_files=result.touched_files,
-        )
+            should_verify = self.auto_verify if auto_verify is None else auto_verify
+            report: Optional[VerificationReport] = None
+            if (
+                should_verify
+                and result.status == "completed"
+                and self.verifier.commands
+                and (result.touched_files or not self.dry_run)
+            ):
+                report = self.verifier.verify_once()
+                self.last_verification_report = report
+                max_fix_attempts = 2
+                attempt = 0
+                while not report.passed and attempt < max_fix_attempts:
+                    attempt += 1
+                    fix_prompt = (
+                        "Self-verification failed on your recent changes. Diagnose each failure from the compiler output below. "
+                        "Use Read offset/limit for only the referenced lines, apply targeted Edit changes, and rerun the failed command; "
+                        "do not re-read whole files or full artifacts unless necessary.\n\n"
+                        f"{report.format_evidence_report()}"
+                    )
+                    fix_res = loop.run(
+                        user_goal=fix_prompt,
+                        initial_messages=result.messages,
+                        cancel_event=None,
+                    )
+                    merged_touched = list(result.touched_files)
+                    for f in fix_res.touched_files:
+                        if f not in merged_touched:
+                            merged_touched.append(f)
+                    result = LoopRunResult(
+                        status=fix_res.status,
+                        final_message=fix_res.final_message,
+                        turns_used=result.turns_used + fix_res.turns_used,
+                        total_tokens=result.total_tokens + fix_res.total_tokens,
+                        total_cost_usd=result.total_cost_usd + fix_res.total_cost_usd,
+                        stop_reason=fix_res.stop_reason,
+                        messages=fix_res.messages,
+                        touched_files=merged_touched,
+                    )
+                    if fix_res.status != "completed":
+                        break
+                    report = self.verifier.verify_once()
+                    report.iterations = attempt + 1
+                    self.last_verification_report = report
+                if result.status == "completed" and not report.passed:
+                    result.status = "verification_failed"
+                    result.stop_reason = "VERIFICATION_FAILED"
+                if report is not None:
+                    evidence = report.format_evidence_report()
+                    result.final_message = f"{result.final_message}\n\n{evidence}"
+        if self.checkpoints.current_turn == checkpoint_turn_before:
+            self._save_loop_checkpoint(result.messages, result.touched_files)
         self.transcript.record("loop_result", {
             "status": result.status,
             "turns_used": result.turns_used,

@@ -1,9 +1,10 @@
 import random
 import time
 import threading
+import urllib.error
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
-from forge.orchestrator.loop import ModelCallable, ModelTurnResponse
+from forge.orchestrator.loop import BudgetExceededError, ModelCallable, ModelTurnResponse
 from forge.policy.redactor import SecretRedactor
 
 
@@ -13,6 +14,13 @@ GEMINI_FREE_TIER_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
 ]
+GEMINI_LITE_MODELS = frozenset(
+    model for model in GEMINI_FREE_TIER_MODELS if model.endswith("-flash-lite")
+)
+GEMINI_CODING_ROLES = frozenset(
+    {"default", "coding", "architect", "implementer", "tester", "reviewer", "security_auditor"}
+)
+GEMINI_TRANSIENT_COOLDOWN_SECONDS = 45.0
 
 MODEL_PRICING_USD_PER_1M = {
     "gemini-3.8-flash": (0.10, 0.40),
@@ -35,6 +43,14 @@ MODEL_PRICING_USD_PER_1M = {
 }
 
 
+TRANSIENT_TRANSPORT_ERRORS = (
+    ConnectionResetError,
+    TimeoutError,
+    OSError,
+    urllib.error.URLError,
+)
+
+
 class ProviderError(Exception):
     """Raised by a provider adapter on HTTP 429 / 5xx or transient failures."""
 
@@ -46,10 +62,6 @@ class ProviderError(Exception):
     @property
     def is_retryable(self) -> bool:
         return self.status_code == 429 or 500 <= self.status_code < 600
-
-
-class BudgetExceededError(Exception):
-    """Raised when the hard dollar budget cap is reached."""
 
 
 @dataclass
@@ -106,6 +118,10 @@ class CostMeter:
             self.total_output_tokens += output_tokens
             self.total_cost_usd += cost_usd
             self.by_provider[provider] = self.by_provider.get(provider, 0.0) + cost_usd
+            if self.total_cost_usd > self.hard_cap_usd:
+                raise BudgetExceededError(
+                    f"Hard budget cap exceeded: ${self.total_cost_usd:.4f} > ${self.hard_cap_usd:.4f}"
+                )
 
     def rollback_reservation(self, reservation_id: str, estimated_cost_usd: float) -> None:
         with self._lock:
@@ -183,6 +199,7 @@ class ModelRouter:
         model: str,
         retry_after: Optional[float] = None,
         daily: bool = False,
+        minimum_cooldown: float = 0.0,
     ) -> float:
         with self._balancer_lock:
             attempt = self._model_cooldown_attempts.get(model, 0)
@@ -192,6 +209,7 @@ class ModelRouter:
                 cooldown = 3600.0
             else:
                 cooldown = min(60.0, 15.0 * (2**attempt))
+            cooldown = min(3600.0, max(minimum_cooldown, cooldown))
             self._model_cooldown_attempts[model] = attempt + 1
             until = self.clock() + cooldown
             existing = self._model_cooldowns.get(model)
@@ -209,13 +227,22 @@ class ModelRouter:
                 self._model_cooldowns.pop(model, None)
             return remaining
 
-    def _next_free_tier_model(self, cooled_model: str) -> Optional[str]:
-        try:
-            start = GEMINI_FREE_TIER_MODELS.index(cooled_model)
-        except ValueError:
-            start = -1
-        for offset in range(1, len(GEMINI_FREE_TIER_MODELS) + 1):
-            candidate = GEMINI_FREE_TIER_MODELS[(start + offset) % len(GEMINI_FREE_TIER_MODELS)]
+    def _next_free_tier_model(self, cooled_model: str, role: str = "default") -> Optional[str]:
+        if role in GEMINI_CODING_ROLES:
+            # Strong models precede lite fallbacks even after a lite model fails.
+            candidates = [model for model in GEMINI_FREE_TIER_MODELS if model != cooled_model]
+            if cooled_model in GEMINI_FREE_TIER_MODELS:
+                candidates.append(cooled_model)
+        else:
+            try:
+                start = GEMINI_FREE_TIER_MODELS.index(cooled_model)
+            except ValueError:
+                start = -1
+            candidates = [
+                GEMINI_FREE_TIER_MODELS[(start + offset) % len(GEMINI_FREE_TIER_MODELS)]
+                for offset in range(1, len(GEMINI_FREE_TIER_MODELS) + 1)
+            ]
+        for candidate in candidates:
             if self._cooldown_remaining(candidate) == 0.0:
                 return candidate
         remaining = [
@@ -230,17 +257,37 @@ class ModelRouter:
                     f"All Gemini free-tier models are cooling down — waiting {wait:.0f}s"
                 )
             self.sleep_fn(wait)
-            for candidate in GEMINI_FREE_TIER_MODELS:
+            for candidate in candidates:
                 if self._cooldown_remaining(candidate) == 0.0:
                     return candidate
         return None
 
-    def _prepare_free_tier_gemini(self, cfg: ProviderConfig) -> bool:
+    def _prepare_free_tier_gemini(self, cfg: ProviderConfig, role: str = "default") -> bool:
         if cfg.model not in GEMINI_FREE_TIER_MODELS:
             return False
+        if role in GEMINI_CODING_ROLES and cfg.model in GEMINI_LITE_MODELS:
+            next_model = next(
+                (
+                    model
+                    for model in GEMINI_FREE_TIER_MODELS
+                    if model not in GEMINI_LITE_MODELS
+                    and self._cooldown_remaining(model) == 0.0
+                ),
+                None,
+            )
+            if not next_model:
+                return False
+            old_model = cfg.model
+            cfg.model = next_model
+            if hasattr(cfg.adapter, "model"):
+                cfg.adapter.model = next_model
+            status = f"Upgrading coding model from {old_model} to {next_model}"
+            if self.status_callback:
+                self.status_callback(status)
+            return True
         if self._cooldown_remaining(cfg.model) == 0.0:
             return False
-        next_model = self._next_free_tier_model(cfg.model)
+        next_model = self._next_free_tier_model(cfg.model, role=role)
         if next_model:
             old_model = cfg.model
             cfg.model = next_model
@@ -276,6 +323,12 @@ class ModelRouter:
             self._model_last_request[cfg.model] = now
         return True
 
+    def _retry_delay(self, attempt: int, retry_after: Optional[float] = None) -> float:
+        if retry_after is not None:
+            return max(0.0, retry_after)
+        jitter = self.random_fn(0.0, self.base_delay_sec)
+        return self.base_delay_sec * (2**attempt) + jitter
+
     def call(
         self,
         role: str,
@@ -291,7 +344,7 @@ class ModelRouter:
             cfg = self.providers[provider_name]
             for attempt in range(self.max_retries + 1):
                 if provider_name == "gemini" and cfg.model in GEMINI_FREE_TIER_MODELS:
-                    rotated = self._prepare_free_tier_gemini(cfg)
+                    rotated = self._prepare_free_tier_gemini(cfg, role=role)
                     if rotated:
                         status = f"Rotating Gemini free-tier model to {cfg.model}"
                         if self.status_callback:
@@ -344,8 +397,9 @@ class ModelRouter:
                             old_model,
                             retry_after=retry_after,
                             daily=daily_exhausted,
+                            minimum_cooldown=GEMINI_TRANSIENT_COOLDOWN_SECONDS,
                         )
-                        next_model = self._next_free_tier_model(cfg.model)
+                        next_model = self._next_free_tier_model(cfg.model, role=role)
                         if next_model:
                             cfg.model = next_model
                             if hasattr(cfg.adapter, "model"):
@@ -361,12 +415,45 @@ class ModelRouter:
                                 self.status_callback(status)
                         continue
 
+                    gemini_server_error = (
+                        provider_name == "gemini"
+                        and role in GEMINI_CODING_ROLES
+                        and cfg.model in GEMINI_FREE_TIER_MODELS
+                        and err.status_code >= 500
+                    )
+                    if gemini_server_error:
+                        self._mark_gemini_cooldown(
+                            cfg.model,
+                            minimum_cooldown=GEMINI_TRANSIENT_COOLDOWN_SECONDS,
+                        )
                     if err.is_retryable and attempt < self.max_retries:
-                        if err.retry_after is not None:
-                            delay = max(0.0, err.retry_after)
-                        else:
-                            jitter = self.random_fn(0.0, self.base_delay_sec)
-                            delay = self.base_delay_sec * (2**attempt) + jitter
+                        delay = self._retry_delay(attempt, err.retry_after)
+                        self.sleep_fn(delay)
+                        if gemini_server_error:
+                            old_model = cfg.model
+                            next_model = self._next_free_tier_model(old_model, role=role)
+                            if next_model and next_model != old_model:
+                                cfg.model = next_model
+                                if hasattr(cfg.adapter, "model"):
+                                    cfg.adapter.model = next_model
+                                status = (
+                                    f"Server error on {old_model} — retrying with {next_model}"
+                                )
+                                if self.status_callback:
+                                    self.status_callback(status)
+                        continue
+                    break
+
+                except TRANSIENT_TRANSPORT_ERRORS as err:
+                    self.cost_meter.rollback_reservation(reservation_id, estimated_cost)
+                    last_error = err
+                    if attempt < self.max_retries:
+                        delay = self._retry_delay(attempt)
+                        if self.status_callback:
+                            self.status_callback(
+                                f"Transient transport error from {provider_name} "
+                                f"({type(err).__name__}); retrying in {delay:.2f}s"
+                            )
                         self.sleep_fn(delay)
                         continue
                     break

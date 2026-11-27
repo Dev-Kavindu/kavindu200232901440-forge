@@ -8,6 +8,16 @@ def test_main_cli_headless_mode(capsys):
     assert "FORGE received: Check status" in out
 
 
+def test_main_cli_headless_saves_checkpoint(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+
+    code = run(["-p", "Check status", "--dry-run", "--output-format", "text"])
+
+    assert code == 0
+    checkpoints = list((tmp_path / ".forge" / "sessions").glob("*/session.json"))
+    assert len(checkpoints) == 1
+
+
 def test_main_cli_default_banner(capsys):
     code = run([])
     assert code == 0

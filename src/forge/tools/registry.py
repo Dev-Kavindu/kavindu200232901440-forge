@@ -1,10 +1,12 @@
+import inspect
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Type
 from pydantic import BaseModel, ValidationError
 from forge.policy.permissions import Decision, PermissionEngine
 from forge.policy.hooks import HookEvent, HookRunner
+from forge.state.telemetry import TelemetryTracer
 from .base import ToolResult
 
 
@@ -13,7 +15,7 @@ class RegisteredTool:
     name: str
     description: str
     input_model: Type[BaseModel]
-    handler: Callable[[Any], ToolResult]
+    handler: Callable[..., ToolResult]
     target_extractor: Callable[[Any], str]
 
 
@@ -31,9 +33,11 @@ class ToolRegistry:
         self,
         policy_engine: PermissionEngine,
         hook_runner: Optional[HookRunner] = None,
+        telemetry: Optional[TelemetryTracer] = None,
     ) -> None:
         self.policy_engine = policy_engine
         self.hook_runner = hook_runner
+        self.telemetry = telemetry
         self._tools: dict[str, RegisteredTool] = {}
 
     def register(
@@ -41,7 +45,7 @@ class ToolRegistry:
         name: str,
         description: str,
         input_model: Type[BaseModel],
-        handler: Callable[[Any], ToolResult],
+        handler: Callable[..., ToolResult],
         target_extractor: Callable[[Any], str],
     ) -> None:
         self._tools[name] = RegisteredTool(
@@ -64,6 +68,26 @@ class ToolRegistry:
         ]
 
     def execute_one(
+        self,
+        request: ToolCallRequest,
+        cancel_event: Optional[threading.Event] = None,
+        approval_callback: Optional[Callable[[str, str, str], bool]] = None,
+        parent_span_id: Optional[str] = None,
+    ) -> ToolResult:
+        if self.telemetry is None:
+            return self._execute_one(request, cancel_event, approval_callback)
+        with self.telemetry.start_span(
+            "tool.execute",
+            {"tool": request.tool_name, "call_id": request.call_id},
+            parent_span_id=parent_span_id,
+        ) as span:
+            result = self._execute_one(request, cancel_event, approval_callback)
+            if not result.ok:
+                span.status = "ERROR"
+                span.error_message = result.error_message or result.error_code
+            return result
+
+    def _execute_one(
         self,
         request: ToolCallRequest,
         cancel_event: Optional[threading.Event] = None,
@@ -96,7 +120,15 @@ class ToolRegistry:
                 next_action="Fix the JSON arguments to match the tool schema and retry.",
             )
 
-        target = tool.target_extractor(parsed_input)
+        try:
+            target = tool.target_extractor(parsed_input)
+        except Exception as err:
+            return ToolResult(
+                ok=False,
+                error_code="TOOL_EXECUTION_ERROR",
+                error_message=f"{tool.name} target extraction failed: {type(err).__name__}: {err}",
+                next_action="Report the tool configuration error and choose another tool.",
+            )
         decision = self.policy_engine.check(tool.name, target)
 
         if decision.decision == Decision.DENY:
@@ -107,6 +139,7 @@ class ToolRegistry:
                 next_action="Do not retry this blocked action; choose a permitted alternative.",
             )
 
+        approved = decision.decision == Decision.ALLOW
         if decision.decision == Decision.ASK:
             approved = approval_callback(tool.name, target, decision.reason) if approval_callback else False
             if not approved:
@@ -132,7 +165,29 @@ class ToolRegistry:
                     next_action="Review the hook policy and choose a permitted alternative.",
                 )
 
-        result = tool.handler(parsed_input)
+        handler_kwargs: dict[str, Any] = {}
+        if cancel_event is not None or tool.name == "Bash":
+            try:
+                parameters = inspect.signature(tool.handler).parameters
+            except (TypeError, ValueError):
+                parameters = {}
+            accepts_kwargs = any(
+                parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters.values()
+            )
+            if cancel_event is not None and ("cancel_event" in parameters or accepts_kwargs):
+                handler_kwargs["cancel_event"] = cancel_event
+            if tool.name == "Bash" and approved and ("approved" in parameters or accepts_kwargs):
+                handler_kwargs["approved"] = True
+        try:
+            result = tool.handler(parsed_input, **handler_kwargs)
+        except Exception as err:
+            result = ToolResult(
+                ok=False,
+                error_code="TOOL_EXECUTION_ERROR",
+                error_message=f"{tool.name} failed: {type(err).__name__}: {err}",
+                next_action="Inspect the error and retry with corrected arguments or another tool.",
+            )
 
         if self.hook_runner is not None:
             post_payload = {**hook_payload, "result": result.model_dump()}
@@ -152,14 +207,27 @@ class ToolRegistry:
         cancel_event: Optional[threading.Event] = None,
         approval_callback: Optional[Callable[[str, str, str], bool]] = None,
         max_workers: int = 4,
+        parent_span_id: Optional[str] = None,
     ) -> dict[str, ToolResult]:
         """Dispatch multiple tool calls concurrently in one turn (FR-01)."""
         results: dict[str, ToolResult] = {}
         with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(requests)))) as pool:
             futures = {
-                req.call_id: pool.submit(self.execute_one, req, cancel_event, approval_callback)
+                req.call_id: pool.submit(
+                    self.execute_one,
+                    req,
+                    cancel_event,
+                    approval_callback,
+                    parent_span_id,
+                )
                 for req in requests
             }
             for call_id, fut in futures.items():
-                results[call_id] = fut.result()
+                while True:
+                    try:
+                        results[call_id] = fut.result(timeout=0.1)
+                        break
+                    except FutureTimeoutError:
+                        # Bounded waits let Python dispatch main-thread signals while tools run.
+                        continue
         return results

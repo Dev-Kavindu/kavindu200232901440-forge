@@ -5,6 +5,7 @@ from enum import IntEnum
 from io import StringIO
 from typing import Any, Optional, TextIO
 from forge.orchestrator.loop import AgenticLoop, LoopRunResult
+from forge.orchestrator.model_router import BudgetExceededError
 
 
 class ForgeExitCode(IntEnum):
@@ -25,6 +26,44 @@ def build_cli_parser() -> argparse.ArgumentParser:
         help="Output format for headless runs.",
     )
     parser.add_argument("--resume", type=str, default=None, help="Resume a previous session by ID.")
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=["mcp-server", "dashboard"],
+        help="Run FORGE as an MCP stdio server or a local observability dashboard.",
+    )
+    parser.add_argument(
+        "--mcp-server",
+        action="store_true",
+        help="Expose FORGE tools over stdio JSON-RPC 2.0.",
+    )
+    parser.add_argument(
+        "--dashboard",
+        action="store_true",
+        help="Serve the local observability dashboard.",
+    )
+    parser.add_argument(
+        "--dashboard-host",
+        default="127.0.0.1",
+        help="Dashboard bind address (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--dashboard-port",
+        type=int,
+        default=8765,
+        help="Dashboard port (default: 8765; 0 selects an available port).",
+    )
+    parser.add_argument(
+        "--dashboard-session",
+        default=None,
+        help="Observe one session ID instead of the most recently updated transcript.",
+    )
+    parser.add_argument(
+        "--auto-verify",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run evidence-backed verification after file changes (default: enabled).",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -79,6 +118,8 @@ def map_result_to_exit_code(result: LoopRunResult) -> ForgeExitCode:
         return ForgeExitCode.INTERRUPTED
     if result.status == "limit_reached":
         return ForgeExitCode.BUDGET_OR_LIMIT_REACHED
+    if result.status in {"hook_blocked", "policy_blocked"}:
+        return ForgeExitCode.POLICY_BLOCKED
     return ForgeExitCode.RUNTIME_ERROR
 
 
@@ -95,6 +136,9 @@ def run_headless(
 
     try:
         result = loop.run(user_goal=prompt, initial_messages=initial_messages)
+    except BudgetExceededError as err:
+        emit_event(stream, "error", {"code": "BUDGET_OR_LIMIT_REACHED", "message": str(err)}, output_format)
+        return ForgeExitCode.BUDGET_OR_LIMIT_REACHED
     except PermissionError as err:
         emit_event(stream, "error", {"code": "POLICY_BLOCKED", "message": str(err)}, output_format)
         return ForgeExitCode.POLICY_BLOCKED

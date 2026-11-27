@@ -9,8 +9,11 @@ from forge.cli.headless import (
     build_cli_parser,
     run_headless,
 )
-from forge.orchestrator.loop import AgenticLoop, LoopLimits, ModelTurnResponse
+from forge.orchestrator.loop import AgenticLoop, LoopLimits, LoopRunResult, ModelTurnResponse
+from forge.orchestrator.model_router import BudgetExceededError
 from forge.policy.permissions import PermissionEngine, PermissionMode
+from forge.runtime import ForgeRuntime
+from forge.tools.git_tools import GitBranchInput, GitCommitInput, GitDraftPRInput
 from forge.tools.registry import ToolRegistry
 
 
@@ -59,6 +62,8 @@ def test_cli_parser_parses_headless_flags():
     args = parser.parse_args(["-p", "Fix tests", "--output-format", "stream-json"])
     assert args.prompt == "Fix tests"
     assert args.output_format == "stream-json"
+    assert args.auto_verify is True
+    assert parser.parse_args(["--no-auto-verify"]).auto_verify is False
 
 
 def test_safe_git_creates_branch_commits_and_forbids_force_push(tmp_path: Path):
@@ -81,3 +86,92 @@ def test_safe_git_creates_branch_commits_and_forbids_force_push(tmp_path: Path):
 
     pr_cmd = git_ops.build_draft_pr_command("Enable JWT", "Automated PR")
     assert "--draft" in pr_cmd
+
+
+def test_safe_git_generates_commit_message(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    (repo / "auth.py").write_text("TOKEN = True\n", encoding="utf-8")
+
+    result = SafeGitIntegration(repo).commit_all()
+
+    assert result.ok is True
+    assert "auth.py" in result.message
+    subject = subprocess.run(
+        ["git", "log", "-1", "--pretty=%s"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert "auth.py" in subject
+
+
+def test_runtime_registers_safe_git_tools(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    runtime = ForgeRuntime(workspace_root=repo, dry_run=True)
+
+    assert {"GitBranch", "GitCommit", "GitDraftPR"}.issubset(runtime.registry._tools)
+    assert runtime.git_tools.branch(GitBranchInput(branch_name="--help")).ok is False
+
+    (repo / "feature.txt").write_text("feature\n", encoding="utf-8")
+    commit = runtime.git_tools.commit(GitCommitInput(generate_message=True))
+    assert commit.ok is True
+    assert "feature.txt" in commit.output["message"]
+
+    draft = runtime.git_tools.draft_pr(GitDraftPRInput(title="Feature"))
+    assert draft.ok is True
+    assert draft.output["force_push"] is False
+    assert "--draft" in draft.output["command"]
+
+
+def test_headless_maps_policy_hook_and_verification_failures():
+    base = dict(
+        final_message="blocked",
+        turns_used=1,
+        total_tokens=0,
+        total_cost_usd=0.0,
+    )
+    for status in ("policy_blocked", "hook_blocked"):
+        result = LoopRunResult(status=status, **base)
+        assert run_headless(_ResultLoop(result), "Run") == ForgeExitCode.POLICY_BLOCKED
+    failed = LoopRunResult(status="verification_failed", **base)
+    assert run_headless(_ResultLoop(failed), "Run") != ForgeExitCode.SUCCESS
+
+
+def test_headless_maps_raised_budget_and_policy_errors():
+    class RaisingLoop:
+        def __init__(self, error):
+            self.error = error
+
+        def run(self, **kwargs):
+            raise self.error
+
+    budget_stream = io.StringIO()
+    assert run_headless(
+        RaisingLoop(BudgetExceededError("cap")),
+        "Run",
+        output_format="stream-json",
+        out_stream=budget_stream,
+    ) == ForgeExitCode.BUDGET_OR_LIMIT_REACHED
+    assert json.loads(budget_stream.getvalue().splitlines()[-1])["code"] == "BUDGET_OR_LIMIT_REACHED"
+
+    policy_stream = io.StringIO()
+    assert run_headless(
+        RaisingLoop(PermissionError("denied")),
+        "Run",
+        output_format="stream-json",
+        out_stream=policy_stream,
+    ) == ForgeExitCode.POLICY_BLOCKED
+    assert json.loads(policy_stream.getvalue().splitlines()[-1])["code"] == "POLICY_BLOCKED"
+
+
+class _ResultLoop:
+    def __init__(self, result: LoopRunResult) -> None:
+        self.result = result
+
+    def run(self, **kwargs) -> LoopRunResult:
+        return self.result

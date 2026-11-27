@@ -69,6 +69,16 @@ def test_tui_interactive_approval_yes_no_always(tmp_path: Path):
     assert tui.approval_callback("Write", "src/app.py", "approval") is True
 
 
+def test_tui_always_allow_package_manager_for_session(tmp_path: Path):
+    tui, _, _ = make_tui(tmp_path)
+    tui.prompt = FakePromptSession(["a"])
+
+    assert tui.approval_callback("Bash", "npm install", "Package-manager approval") is True
+    assert tui.approval_callback("Bash", "npm install", "Package-manager approval") is True
+    assert tui.prompt.answers == []
+    assert ("Bash", "npm install") in tui.always_allowed
+
+
 def test_tui_plan_toggle(tmp_path: Path):
     tui, console, output = make_tui(tmp_path)
     tui.prompt = FakePromptSession(["approve"])
@@ -133,6 +143,16 @@ def test_tui_run_loop_and_render_result(tmp_path: Path):
     assert result.status == "completed"
     tui.render_result(result)
     assert "FORGE received" in output.getvalue() or "offline" in output.getvalue().lower() or result.final_message
+
+
+def test_tui_run_loop_saves_checkpoint(tmp_path: Path):
+    tui, _, _ = make_tui(tmp_path)
+
+    result = tui.run_loop("Give a summary")
+
+    assert result.status == "completed"
+    assert tui.runtime.checkpoints.session_file.is_file()
+    assert tui.runtime.checkpoints.current_turn == 1
 
 
 def test_tui_rewind_and_unknown_custom_command(tmp_path: Path):

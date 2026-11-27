@@ -47,8 +47,9 @@ def test_crash_safe_resume_after_simulated_kill(tmp_path: Path):
     ]
     mgr.save_checkpoint(turn=3, messages=msgs, touched_files=["main.py"])
 
-    # Simulate kill -9 by dropping the in-memory manager completely
+    # Simulate kill -9 by dropping the manager and leaving an uncheckpointed edit behind.
     del mgr
+    (workspace / "main.py").write_text("print('uncheckpointed')\n", encoding="utf-8")
 
     resumed_mgr, state = CheckpointManager.resume(workspace, session_id="sess_crash", store_root=store)
     assert state.session_id == "sess_crash"
@@ -56,6 +57,15 @@ def test_crash_safe_resume_after_simulated_kill(tmp_path: Path):
     assert state.messages == msgs
     assert "main.py" in state.tracked_files
     assert (workspace / "main.py").read_text(encoding="utf-8") == "print('ok')\n"
+
+
+@pytest.mark.parametrize(
+    "session_id",
+    ["", ".", "..", "../escape", "..\\escape", "/absolute", "C:\\escape"],
+)
+def test_checkpoint_rejects_unsafe_session_ids(tmp_path: Path, session_id: str) -> None:
+    with pytest.raises(ValueError, match="Session ID"):
+        CheckpointManager(tmp_path, session_id=session_id)
 
 
 def test_checkpoint_rejects_path_outside_workspace(tmp_path: Path):

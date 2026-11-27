@@ -3,7 +3,7 @@ name = "forge"
 version = "0.1.0"
 description = "FORGE autonomous 8-layer software engineering agent platform"
 authors = [{ name = "Your Name", email = "you@example.com" }]
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.12,<3.14"
 dependencies = [
     "e2b-code-interpreter>=2.10.5",
     "pydantic>=2.6.0,<3",
@@ -13,6 +13,13 @@ dependencies = [
     "tree-sitter>=0.26.1",
     "tree-sitter-bash>=0.25.1",
     "tree-sitter-python>=0.25.0",
+    "crewai>=1.15.45",
+]
+
+[project.optional-dependencies]
+documents = [
+    "pypdf>=5.0,<7",
+    "python-docx>=1.1,<2",
 ]
 
 [project.scripts]
@@ -30,3 +37,28 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
+filterwarnings = ["ignore::DeprecationWarning:crewai.*"]
+
+[tool.mutmut]
+runner = "scripts/run_mutation.py"
+min_score = 60.0
+jobs = 4
+timeout_seconds = 30
+report = "mutation-report.json"
+
+[[tool.mutmut.targets]]
+module = "src/forge/policy/permissions.py"
+tests = ["tests/test_policy.py"]
+
+[[tool.mutmut.targets]]
+module = "src/forge/tools/base.py"
+tests = ["tests/test_file_tools.py"]
+
+[[tool.mutmut.targets]]
+module = "src/forge/orchestrator/plan_mode.py"
+tests = ["tests/test_orchestrator.py::test_plan_mode_approve_and_reject", "tests/test_plan_mode_workflow.py"]
+
+[[tool.mutmut.targets]]
+module = "src/forge/context/engine.py"
+tests = ["tests/test_context_engine.py"]

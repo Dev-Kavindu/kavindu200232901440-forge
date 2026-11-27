@@ -19,6 +19,26 @@ from forge.tools.file_tools import EditInput, FileToolSet, ReadInput
 from forge.tools.search_tools import GlobInput, GrepInput, SearchAndTodoToolSet
 
 
+def _assert_required_properties(schema: object, path: str = "parameters") -> None:
+    if isinstance(schema, list):
+        for index, item in enumerate(schema):
+            _assert_required_properties(item, f"{path}[{index}]")
+        return
+    if not isinstance(schema, dict):
+        return
+
+    if "required" in schema:
+        properties = schema.get("properties", {})
+        assert isinstance(properties, dict), f"{path}.required has no properties object"
+        required = schema["required"]
+        assert isinstance(required, list), f"{path}.required must be a list"
+        missing = [name for name in required if name not in properties]
+        assert not missing, f"{path}.required references undefined properties: {missing}"
+
+    for key, value in schema.items():
+        _assert_required_properties(value, f"{path}.{key}")
+
+
 def test_grep_default_cap_and_truncation_python(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     target = tmp_path / "lines.txt"
     target.write_text("\n".join(f"MATCH line {i}" for i in range(30)), encoding="utf-8")
@@ -143,6 +163,11 @@ def test_runtime_static_prompt_includes_repo_map_and_stack(tmp_path: Path, monke
 
     assert "Next.js (16.4.6)" in prompt
     assert "Tailwind CSS v4" in prompt
+    assert "Read offset (zero-based) and limit" in prompt
+    assert "Diagnose from compiler stdout/stderr" in prompt
+    read_schema = next(schema for schema in runtime.registry.schemas() if schema["name"] == "Read")
+    assert "offset" in read_schema["parameters"]["properties"]
+    assert "limit" in read_schema["parameters"]["properties"]
     assert "app/page.tsx" in prompt
     assert ".env.local" not in prompt
     assert "node_modules" not in prompt
@@ -160,6 +185,19 @@ def test_runtime_static_prompt_includes_repo_map_and_stack(tmp_path: Path, monke
     assert "POSIX shell" in py_prompt
     assert "Python project" in py_prompt
     assert "... (truncated)" in py_prompt
+
+
+def test_bash_guidance_requires_standalone_package_manager_commands(tmp_path: Path) -> None:
+    guidance = (
+        "Never chain package-manager commands (`npm install`, `npm ci`, `yarn`, `pnpm`, "
+        "`pip install`, `uv sync`) with `&&`, `;`, or `|`—always run them as standalone single commands."
+    )
+    runtime = ForgeRuntime(workspace_root=tmp_path, dry_run=True)
+
+    assert guidance in runtime._build_static_system_prompt()
+    bash_schema = next(schema for schema in runtime.registry.schemas() if schema["name"] == "Bash")
+    assert guidance in bash_schema["description"]
+    assert guidance in bash_schema["parameters"]["properties"]["command"]["description"]
 
 
 def test_provider_helpers_and_error_paths(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -221,3 +259,97 @@ def test_provider_helpers_and_error_paths(monkeypatch: pytest.MonkeyPatch) -> No
             [{"name": "Read", "description": "read", "parameters": schema}],
         )
     assert exc_info.value.status_code == 504
+
+
+def test_gemini_schema_sanitizer_preserves_property_names_and_filters_required() -> None:
+    schema = {
+        "type": "object",
+        "title": "Root metadata",
+        "properties": {
+            "title": {"type": "string", "title": "Title metadata"},
+            "default": {"type": "string", "default": "value"},
+            "additionalProperties": {"type": "boolean"},
+            "$schema": {"type": "string"},
+            "nested": {
+                "type": "object",
+                "properties": {"title": {"type": "string", "title": "Nested title metadata"},
+                },
+                "required": ["title", "missing"],
+            },
+        },
+        "required": ["title", "default", "additionalProperties", "$schema", "missing"],
+    }
+
+    cleaned = _sanitize_gemini_schema(schema)
+
+    assert "title" not in cleaned
+    assert set(cleaned["properties"]) == {
+        "title", "default", "additionalProperties", "$schema", "nested",
+    }
+    assert cleaned["properties"]["title"] == {"type": "string"}
+    assert cleaned["properties"]["default"] == {"type": "string"}
+    assert cleaned["required"] == ["title", "default", "additionalProperties", "$schema"]
+    assert cleaned["properties"]["nested"]["required"] == ["title"]
+    _assert_required_properties(cleaned)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["missing"]},
+        {"type": "object", "properties": {}, "required": []},
+        {"type": "object", "required": ["missing"]},
+    ],
+)
+def test_gemini_schema_sanitizer_omits_empty_required(schema: dict) -> None:
+    cleaned = _sanitize_gemini_schema(schema)
+
+    assert "required" not in cleaned
+    _assert_required_properties(cleaned)
+
+
+def test_all_registered_tool_schemas_have_valid_required_properties(tmp_path: Path) -> None:
+    runtime = ForgeRuntime(workspace_root=tmp_path, dry_run=True, auto_verify=False)
+    schemas = runtime.registry.schemas()
+
+    assert schemas
+    for schema in schemas:
+        _assert_required_properties(schema["parameters"], schema["name"])
+
+    by_name = {schema["name"]: schema["parameters"] for schema in schemas}
+    for name in ("GitDraftPR", "GitCreatePR"):
+        assert "title" in by_name[name]["properties"]
+        assert by_name[name]["required"] == ["title"]
+
+
+def test_registered_tool_schemas_serialize_as_valid_gemini_declarations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = ForgeRuntime(workspace_root=tmp_path, dry_run=True, auto_verify=False)
+    schemas = runtime.registry.schemas()
+    captured_payload: dict = {}
+
+    def fake_urlopen(request, timeout):
+        captured_payload.update(json.loads(request.data.decode("utf-8")))
+        return io.BytesIO(b'{"candidates": []}')
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    GeminiProviderAdapter(api_key="offline-placeholder", model="test-model")(
+        [{"role": "user", "content": "test"}],
+        schemas,
+    )
+
+    declarations = captured_payload["tools"][0]["functionDeclarations"]
+    assert [declaration["name"] for declaration in declarations] == [
+        schema["name"] for schema in schemas
+    ]
+    for declaration in declarations:
+        _assert_required_properties(declaration["parameters"], declaration["name"])
+
+    by_name = {declaration["name"]: declaration["parameters"] for declaration in declarations}
+    for name in ("GitDraftPR", "GitCreatePR"):
+        assert "title" in by_name[name]["properties"]
+        assert by_name[name]["required"] == ["title"]
+
+    assert json.loads(json.dumps(captured_payload)) == captured_payload

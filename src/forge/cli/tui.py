@@ -1,11 +1,14 @@
 import difflib
 import json
 import os
+import signal
+import sys
 import threading
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from prompt_toolkit import PromptSession
+from prompt_toolkit.keys import Keys
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.markup import escape
@@ -17,8 +20,56 @@ from rich.text import Text
 from forge.cli.commands_and_skills import SlashCommandManager
 from forge.config_store import GlobalConfigStore
 from forge.orchestrator.loop import LoopRunResult
+from forge.orchestrator.plan_mode import ExecutionPlan, PlanAction, PlanReviewResult
 from forge.policy.permissions import PermissionMode
 from forge.runtime import ForgeRuntime
+
+
+class _WindowsInterruptReader:
+    def __init__(self) -> None:
+        import msvcrt
+
+        self._msvcrt = msvcrt
+
+    def read_key(self, stop: threading.Event) -> Optional[str]:
+        while not stop.is_set():
+            if self._msvcrt.kbhit():
+                return self._msvcrt.getwch()
+            stop.wait(0.05)
+        return None
+
+    def close(self) -> None:
+        return None
+
+
+class _PosixInterruptReader:
+    def __init__(self) -> None:
+        import termios
+        import tty
+
+        self._termios = termios
+        self._descriptor = sys.stdin.fileno()
+        self._original = termios.tcgetattr(self._descriptor)
+        tty.setraw(self._descriptor, termios.TCSANOW)
+
+    def read_key(self, stop: threading.Event) -> Optional[str]:
+        import select
+
+        while not stop.is_set():
+            readable, _, _ = select.select([self._descriptor], [], [], 0.1)
+            if readable:
+                return os.read(self._descriptor, 1).decode("latin-1")
+        return None
+
+    def close(self) -> None:
+        try:
+            self._termios.tcsetattr(self._descriptor, self._termios.TCSANOW, self._original)
+        except (OSError, self._termios.error):
+            pass
+
+
+def _create_interrupt_reader() -> Any:
+    return _WindowsInterruptReader() if os.name == "nt" else _PosixInterruptReader()
 
 
 def _masked_prompt(session: Any, message: str) -> str:
@@ -37,6 +88,7 @@ def run_onboarding_wizard(
     console: Optional[Console] = None,
     prompt_session: Optional[Any] = None,
     dry_run: bool = False,
+    auto_verify: Optional[bool] = None,
 ) -> "ForgeRuntime":
     store = config_store or GlobalConfigStore()
     output = console or Console()
@@ -138,6 +190,7 @@ def run_onboarding_wizard(
         provider=provider,
         model=model,
         config_store=store,
+        auto_verify=auto_verify,
     )
 
 
@@ -170,10 +223,18 @@ class ForgeInteractiveTUI:
         self.cancel_event = threading.Event()
         self.always_allowed: set[tuple[str, str]] = set()
         self.previous_permission_mode = runtime.permissions.mode
-        self.plan_mode = False
+        self.plan_mode = runtime.permissions.mode == PermissionMode.PLAN
+        self.pending_plan: Optional[ExecutionPlan] = None
         self._active_status: Optional[Any] = None
+        self._active_loop: Optional[Any] = None
+        self._interrupt_requested = False
+        self._interrupt_reader_factory: Optional[Callable[[], Any]] = None
+        self._interrupt_reader: Optional[Any] = None
+        self._interrupt_thread: Optional[threading.Thread] = None
+        self._interrupt_cleanup_thread: Optional[threading.Thread] = None
+        self._interrupt_stop = threading.Event()
         self.slash_commands = SlashCommandManager(runtime.repo_root / ".forge" / "commands")
-        runtime.approval_callback = self.approval_callback
+        runtime.approval_callback = None if self.plan_mode else self.approval_callback
         runtime.status_callback = self.show_balancer_status
         if hasattr(runtime.model_router, "status_callback"):
             runtime.model_router.status_callback = self.show_balancer_status
@@ -226,6 +287,7 @@ class ForgeInteractiveTUI:
             return True
         if self._active_status is not None:
             self._active_status.stop()
+            self._stop_interrupt_listener()
         try:
             if reason:
                 self.console.print(
@@ -244,6 +306,7 @@ class ForgeInteractiveTUI:
         finally:
             if self._active_status is not None:
                 self._active_status.start()
+                self._start_interrupt_listener()
         if answer == "a":
             self.always_allowed.add(key)
             return True
@@ -408,19 +471,97 @@ class ForgeInteractiveTUI:
             self.console.print(Panel(str(error), title="Rewind Failed", border_style="red"))
         return True
 
+    def show_plan(self, plan: ExecutionPlan) -> None:
+        table = Table(title="Proposed Execution Plan", show_header=True, header_style="bold cyan")
+        table.add_column("Step")
+        table.add_column("Description")
+        for step in plan.steps:
+            table.add_row(escape(step.id), escape(step.description))
+        self.console.print(Panel(escape(plan.summary), title="Plan Summary", border_style="magenta"))
+        self.console.print(table)
+
+    def show_todos(self) -> None:
+        todos = self.runtime.search_tools.get_todos()
+        if not todos:
+            return
+        table = Table(title="Live Plan Todos", show_header=True, header_style="bold cyan")
+        table.add_column("ID")
+        table.add_column("Status")
+        table.add_column("Task")
+        for todo in todos:
+            table.add_row(escape(todo.id), escape(todo.status), escape(todo.content))
+        self.console.print(table)
+
+    def _review_plan_callback(self, plan: ExecutionPlan) -> Optional[PlanReviewResult]:
+        self.show_plan(plan)
+        try:
+            decision = self.prompt.prompt(
+                "Approve, edit, or reject this plan? [approve/edit/reject]: "
+            ).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return PlanReviewResult(action=PlanAction.REJECT, reason="Review cancelled")
+
+        if decision == "approve":
+            return PlanReviewResult(action=PlanAction.APPROVE)
+        if decision == "reject":
+            return PlanReviewResult(action=PlanAction.REJECT)
+        if decision != "edit":
+            self.console.print("[yellow]Choose approve, edit, or reject.[/yellow]")
+            return None
+
+        self.console.print("[dim]Paste the edited plan as JSON with goal, summary, and steps.[/dim]")
+        try:
+            edited_text = self.prompt.prompt("Edited plan JSON: ")
+            edited_plan = self.runtime.parse_execution_plan(edited_text)
+        except (EOFError, KeyboardInterrupt, ValueError) as error:
+            self.console.print(Panel(str(error), title="Plan Edit Failed", border_style="red"))
+            return None
+        return PlanReviewResult(action=PlanAction.EDIT, edited_plan=edited_plan)
+
+    def review_plan(self, plan: ExecutionPlan) -> None:
+        review = self._review_plan_callback(plan)
+        if review is None:
+            return
+        result = self.runtime.submit_plan(plan, lambda _: review)
+        if result.action == PlanAction.REJECT:
+            self.runtime.approval_callback = None
+            self.console.print("[yellow]Plan rejected. Read-only Plan Mode remains active.[/yellow]")
+            return
+
+        self.pending_plan = None
+        self.plan_mode = False
+        self.runtime.approval_callback = self.approval_callback
+        action = "edited" if result.action == PlanAction.EDIT else "approved"
+        self.console.print(f"[green]Plan {action}. Execution tools are unlocked.[/green]")
+        self.show_todos()
+
+    def review_generated_plan(self, content: str) -> None:
+        try:
+            plan = self.runtime.parse_execution_plan(content)
+        except ValueError as error:
+            self.console.print(Panel(str(error), title="Plan Not Captured", border_style="red"))
+            return
+        self.pending_plan = plan
+        self.review_plan(plan)
+
     def toggle_plan(self) -> None:
         if not self.plan_mode:
             self.previous_permission_mode = self.runtime.permissions.mode
-            self.runtime.permissions.mode = PermissionMode.PLAN
+            self.pending_plan = None
+            self.runtime.enter_plan_mode()
             self.runtime.approval_callback = None
             self.plan_mode = True
             self.console.print(
                 Panel(
-                    "Plan Mode is active. Read-only tools are allowed; writes and Bash are denied.",
+                    "Plan Mode is active. Read-only tools are allowed; writes, Bash, and todo updates are denied.",
                     title="Plan Mode",
                     border_style="magenta",
                 )
             )
+            return
+
+        if self.pending_plan is not None:
+            self.review_plan(self.pending_plan)
             return
 
         try:
@@ -616,11 +757,94 @@ class ForgeInteractiveTUI:
             parts.append(f"modified: {files_str}")
         self.console.print(Rule(title=f"[dim]{' · '.join(parts)}[/dim]", style="dim"))
 
+    @staticmethod
+    def _cleanup_interrupt(loop: Any) -> None:
+        try:
+            loop._cleanup_on_interrupt()
+        except Exception:
+            pass
+
+    def _request_interrupt(self, *, defer_cleanup: bool) -> None:
+        self.cancel_event.set()
+        if self._interrupt_requested:
+            return
+        self._interrupt_requested = True
+        loop = self._active_loop
+        if loop is None:
+            return
+        if defer_cleanup:
+            self._interrupt_cleanup_thread = threading.Thread(
+                target=self._cleanup_interrupt,
+                args=(loop,),
+                name="forge-interrupt-cleanup",
+                daemon=True,
+            )
+            self._interrupt_cleanup_thread.start()
+        else:
+            loop._cleanup_on_interrupt()
+
+    def request_interrupt(self) -> None:
+        """Cancel the active loop and terminate its foreground/background Bash jobs."""
+        self._request_interrupt(defer_cleanup=False)
+
+    def _handle_sigint(self, _signum: int, _frame: Any) -> None:
+        self._request_interrupt(defer_cleanup=True)
+
+    def _watch_interrupt_keys(self, reader: Any) -> None:
+        try:
+            while not self._interrupt_stop.is_set():
+                key = reader.read_key(self._interrupt_stop)
+                if key in {"\x03", "\x1b", Keys.ControlC, Keys.Escape}:
+                    self.request_interrupt()
+                    return
+        except (EOFError, KeyboardInterrupt):
+            self.request_interrupt()
+        except Exception:
+            return
+
+    def _start_interrupt_listener(self) -> None:
+        factory = self._interrupt_reader_factory
+        if factory is None and (os.getenv("PYTEST_CURRENT_TEST") or not sys.stdin.isatty()):
+            return
+        try:
+            reader = factory() if factory is not None else _create_interrupt_reader()
+        except Exception:
+            return
+        self._interrupt_reader = reader
+        self._interrupt_stop.clear()
+        self._interrupt_thread = threading.Thread(
+            target=self._watch_interrupt_keys,
+            args=(reader,),
+            name="forge-interrupt-listener",
+            daemon=True,
+        )
+        self._interrupt_thread.start()
+
+    def _stop_interrupt_listener(self) -> None:
+        self._interrupt_stop.set()
+        if self._interrupt_reader is not None:
+            try:
+                self._interrupt_reader.close()
+            except Exception:
+                pass
+        if self._interrupt_thread is not None:
+            self._interrupt_thread.join(timeout=0.5)
+        self._interrupt_reader = None
+        self._interrupt_thread = None
+
     def run_loop(self, prompt: str) -> LoopRunResult:
         loop = self.runtime.create_loop()
-        loop.approval_callback = self.approval_callback
+        loop.approval_callback = None if self.plan_mode else self.approval_callback
         status = self.console.status("[bold cyan]FORGE is thinking and executing tools...[/bold cyan]", spinner="dots")
         self._active_status = status
+        self._active_loop = loop
+        self._interrupt_requested = False
+        self.cancel_event.clear()
+        previous_sigint = None
+        if threading.current_thread() is threading.main_thread():
+            previous_sigint = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, self._handle_sigint)
+        self._start_interrupt_listener()
         try:
             with status:
                 return loop.run(
@@ -629,7 +853,14 @@ class ForgeInteractiveTUI:
                     cancel_event=self.cancel_event,
                 )
         finally:
+            self._stop_interrupt_listener()
+            if self._interrupt_cleanup_thread is not None:
+                self._interrupt_cleanup_thread.join(timeout=5)
+                self._interrupt_cleanup_thread = None
+            self._active_loop = None
             self._active_status = None
+            if previous_sigint is not None:
+                signal.signal(signal.SIGINT, previous_sigint)
 
     def run(self) -> int:
         self.show_banner()
@@ -655,6 +886,8 @@ class ForgeInteractiveTUI:
                 result = self.run_loop(prompt_to_submit)
                 self.messages = [dict(message) for message in result.messages]
                 self.render_result(result, start_index=prev_len)
+                if self.plan_mode and result.status == "completed":
+                    self.review_generated_plan(result.final_message)
                 if result.status == "limit_reached":
                     self.console.print(f"[yellow]{result.stop_reason}: {result.final_message}[/yellow]")
                 elif result.status == "interrupted":

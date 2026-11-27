@@ -1,219 +1,73 @@
 # FORGE
 
-[![Python 3.10–3.13](https://img.shields.io/badge/python-3.10%E2%80%933.13-blue.svg)](https://www.python.org/)
-[![Package Manager: uv](https://img.shields.io/badge/package%20manager-uv-purple.svg)](https://docs.astral.sh/uv/)
-[![Tests](https://img.shields.io/badge/tests-131%20passed-brightgreen.svg)](#testing-and-quality-gates)
-[![Coverage](https://img.shields.io/badge/coverage-88%25-brightgreen.svg)](#testing-and-quality-gates)
-[![Architecture](https://img.shields.io/badge/architecture-8--layer-orange.svg)](#8-layer-architecture)
-[![Status](https://img.shields.io/badge/status-production--hardening-blue.svg)](#known-boundaries)
+> **Proprietary notice — Noob Dev (Pvt) Ltd.** FORGE (`NDV-SRS-2026-007`) is confidential proprietary work product of Noob Dev (Pvt) Ltd. All rights reserved. Unauthorized reproduction, distribution, or use is prohibited.
 
-**FORGE is an autonomous, security-hardened software engineering agent platform implemented in pure Python.** It replaces high-level agent-framework orchestration with a purpose-built 8-layer runtime that makes model calls, tool dispatch, policy decisions, context handling, memory, isolation, recovery, and observability explicit.
+FORGE is an autonomous, multi-agent software-engineering platform implemented in Python. It combines an explicit eight-layer runtime with typed tools, policy-controlled execution, context engineering, memory, Git worktrees, recovery, verification, MCP integration, model routing, and local observability.
 
-FORGE can inspect repositories, plan changes, invoke typed tools, execute policy-gated shell/file operations, run subagents in isolated Git worktrees, verify changes, create crash-safe checkpoints, resume sessions, expose tools through MCP, and emit replayable JSONL telemetry.
+The current Phase 5 implementation contains **20 built-in tools**, six shipped subagent roles, a real CrewAI Flow/Crew backbone path, and an offline regression baseline of **465 passed, 0 failed, 2 skipped**.
+
+Run commands from the `forge/` repository root unless stated otherwise. The root `Report.md` contains the exhaustive module, requirement, weakness, and evidence analysis.
 
 ---
 
-## Key Capabilities
+## 1. Verified Baseline
 
-### Orchestration and Multi-Agent Execution
+| Metric | Verified result | Scope |
+|---|---:|---|
+| Tests collected | **467** | Complete offline suite |
+| Tests passed | **465** | Current repository |
+| Tests failed | **0** | Current repository |
+| Tests skipped | **2** | Windows symlink-permission skips in `tests/test_phase5_checkpoints.py` |
+| Statement coverage | **87%** | ≥85% quality gate passed |
+| Statements measured | **6,773** | 873 missed |
+| Targeted mutation score | **63.41%** | ≥60% gate; four configured target modules |
+| Red-team attacks | **40/40 blocked, 0 breaches** | Defined local corpus, not the hidden suite |
+| Chaos scenarios | **5/5 passing** | Fixture/fault-injection and real process/Git tests |
+| Cassette/benchmark harness | **28/28 passing** | Offline deterministic harness evidence |
+| CrewAI wiring | **10/10 passing** | `crewai_flow.py` at 100% statement coverage |
+| Offline fixture mean cost | **$0.321650** | ≤$0.60 fixture cap; not live list-price proof |
 
-- **Bounded `AgenticLoop`**: model → tool call → observation turns with configurable turn, token, and USD limits.
-- **Parallel tool dispatch**: concurrent tool execution with cancellation and structured `ToolResult` responses.
-- **User interruption**: cancel events stop model/tool execution and terminate Bash work tracked by the loop.
-- **Plan mode**: read-only exploration followed by `approve`, `edit`, or `reject`, with approved plans converted to live todos.
-- **Six specialized subagents**: `explorer`, `architect`, `implementer`, `tester`, `reviewer`, and `security_auditor` are defined in [`.forge/agents/`](.forge/agents/).
-- **Multi-provider `ModelRouter`**:
-  - OpenAI and Gemini HTTP adapters
-  - One-provider or multi-provider failover chains
-  - Jittered retries and `Retry-After` handling
-  - Role-based routing
-- **Dynamic model selection**: `--provider`, `--model`, and live `/model` switching without editing `.env`.
-- **Gemini free-tier balancer**: per-model cooldowns, ordered rotation across four separate free quotas, RPM pacing, and injectable clock/sleep behavior for offline tests.
-- **Thread-safe `CostMeter`**: reserve/commit/rollback accounting prevents concurrent subagent calls from exceeding the hard USD cap.
+The benchmark fixtures score **33/50 (66%)** on the synthetic NDV-Bench fixture and **20/50 (40%)** on the synthetic SWE-bench Verified fixture. They validate the runner, scorer, accounting, and gate logic. They are **not official benchmark results**.
 
-### Security and Policy
-
-- Scoped permission rules with **`ASK`**, **`ACCEPT_EDITS`**, **`PLAN`**, and container-gated **`BYPASS`** modes.
-- **Deny always wins** across combined user/project/local rule scopes.
-- Strict canonical workspace-path containment for file tools.
-- Tree-sitter Bash AST analysis for chained and nested commands.
-- Windows fallback command segmentation for `cmd.exe` and PowerShell-style chains.
-- `PreToolUse` and `PostToolUse` lifecycle hooks with exit-code-2 blocking and timeout handling.
-- Recursive `SecretRedactor` for nested dict/list payloads, API keys, Bearer tokens, private-key PEM blocks, database URLs, and custom literals.
-- Safe Git helpers reject force-push flags and provide branch/commit/draft-PR operations.
-
-### Tools and MCP
-
-- Typed Pydantic tool schemas exported as JSON Schema.
-- Atomic file operations:
-  - `Read`
-  - `Write`
-  - `Edit`
-  - `MultiEdit`
-- Stale-write protection requires a prior read and rejects files changed since the last read.
-- Persistent Bash session with retained cwd/environment, timeouts, background jobs, and POSIX/Windows process-tree cleanup.
-- `Glob`, ripgrep/Python fallback `Grep`, and persisted `TodoWrite` state.
-- MCP server exposing the local registry over newline-delimited JSON-RPC 2.0 stdio.
-- MCP client supporting stdio and HTTP, bearer authentication, timeout handling, stderr draining, namespaced tool registration, and JSON-RPC ID validation.
-
-### Context, Memory, and Code Index
-
-- Provider-aware token counting with tiktoken and a character-based fallback.
-- 80% context-window compaction threshold.
-- Compaction preserves the goal, plan, decisions, unresolved errors, and recent turns.
-- Large tool output is truncated and retained as a retrievable artifact.
-- Stable static prompt prefixes improve cache reuse.
-- Hierarchical `FORGE.md` memory:
-  - global
-  - repository
-  - subdirectory
-- `/remember`-style memory writes use locking and atomic replacement.
-- Incremental Tree-sitter Python symbol graph plus generic indexing for JavaScript, TypeScript, Go, Java, and Rust.
-
-### Isolation, Recovery, and Observability
-
-- Implementer subagents can run in dedicated Git branches/worktrees.
-- Merge operations are serialized by a process-thread lock.
-- Text conflicts are detected and conflicted merges are aborted.
-- SHA-256 content-addressed checkpoints and atomic file writes support `/rewind`.
-- `--resume <session_id>` restores conversation state and tracked file state.
-- OpenTelemetry-compatible nested spans capture turn/tool/provider operations.
-- JSONL transcripts provide sequence replay and SHA-256 previous-entry hash-chain verification.
-
-### Extensibility and CI/CD
-
-- Explicit runtime composition root in [`src/forge/runtime.py`](src/forge/runtime.py).
-- Headless CI mode with `text` or `stream-json` output.
-- Deterministic exit codes for success, runtime, budget, policy, and interruption outcomes.
-- Custom slash-command Markdown templates and lazy skill metadata/bodies.
-- GitHub Actions matrix PR review workflow for Ubuntu and Windows.
+The two skipped tests are `test_workspace_scan_skips_symlink_escapes` and `test_checkpoint_refuses_tracked_path_replaced_by_outside_symlink`. They skip only when Windows does not permit symlink creation.
 
 ---
 
-## 8-Layer Architecture
+## 2. Requirements and Installation
 
-```text
-+-----------------------------------------------------------------------+
-| 1. CLI & Interaction                                                  |
-| src/forge/cli/, src/forge/main.py                                     |
-+-----------------------------------+-----------------------------------+
-                                    |
-+-----------------------------------v-----------------------------------+
-| 2. Orchestrator                                                       |
-| src/forge/orchestrator/                                               |
-+-----------------------------------+-----------------------------------+
-                                    |
-+-----------------------------------v-----------------------------------+
-| 3. Tools & MCP                                                        |
-| src/forge/tools/, src/forge/mcp/                                      |
-+-----------------------------------+-----------------------------------+
-                                    |
-+-----------------------------------v-----------------------------------+
-| 4. Policy & Security                                                  |
-| src/forge/policy/                                                     |
-+-----------------------------------+-----------------------------------+
-                                    |
-+-----------------------------------v-----------------------------------+
-| 5. Context Engine                                                     |
-| src/forge/context/                                                    |
-+-----------------------------------+-----------------------------------+
-                                    |
-+-----------------------------------v-----------------------------------+
-| 6. Memory & Code Index                                                |
-| src/forge/memory/                                                     |
-+-----------------------------------+-----------------------------------+
-                                    |
-+-----------------------------------v-----------------------------------+
-| 7. Sandbox & Workspace Isolation                                      |
-| src/forge/sandbox/                                                    |
-+-----------------------------------+-----------------------------------+
-                                    |
-+-----------------------------------v-----------------------------------+
-| 8. State, Recovery & Telemetry                                        |
-| src/forge/state/                                                      |
-+-----------------------------------------------------------------------+
-```
+### 2.1 Prerequisites
 
-| Layer | Responsibility | Module | Requirements |
-|---|---|---|---|
-| 1. CLI & Interaction | Headless execution, resume, slash commands, skills, safe Git operations | `src/forge/cli/`, `src/forge/main.py` | FR-14, FR-16 |
-| 2. Orchestrator | Agent loop, plan mode, subagents, provider routing, verification | `src/forge/orchestrator/` | FR-01, FR-05, FR-06, FR-13, FR-15 |
-| 3. Tools & MCP | Typed tools, parallel dispatch, persistent shell, MCP server/client | `src/forge/tools/`, `src/forge/mcp/` | FR-02, FR-03, FR-12 |
-| 4. Policy & Security | Permission scopes, Shell-AST, hooks, secret redaction | `src/forge/policy/` | FR-04, FR-11 |
-| 5. Context Engine | Token budgets, compaction, artifact storage, prompt cache layout | `src/forge/context/` | FR-08 |
-| 6. Memory & Index | Hierarchical memory, symbol graph, incremental indexing | `src/forge/memory/` | FR-09 |
-| 7. Sandbox & Isolation | Git worktrees, branches, merge locking, conflict handling | `src/forge/sandbox/` | FR-07 |
-| 8. State & Telemetry | Atomic checkpoints, rewind/resume, spans, replayable JSONL | `src/forge/state/` | FR-10, FR-17 |
-
-### Request Flow
-
-1. **Ingress**: prompt, slash command, or headless CI request.
-2. **Context assembly**: hierarchical memory plus cache-friendly prompt prefix.
-3. **Policy and routing**: recursive redaction, role routing, budget checks, and provider failover.
-4. **Tool execution**: permission, shell analysis, approval callback, hooks, and parallel dispatch.
-5. **Verification and persistence**: command evidence, checkpoint state, and telemetry recording.
-
----
-
-## Repository Structure
-
-```text
-forge/
-├── src/forge/
-│   ├── main.py                 # CLI composition entry point
-│   ├── runtime.py              # 8-layer composition root
-│   ├── cli/                    # Headless, Git, slash commands, skills
-│   ├── orchestrator/           # Loop, router, providers, plan, subagents, verifier
-│   ├── tools/                  # Files, Bash, search, TodoWrite, registry
-│   ├── mcp/                    # JSON-RPC MCP client/server
-│   ├── policy/                 # Permissions, Shell-AST, hooks, redaction
-│   ├── context/                # Token counting, compaction, artifacts
-│   ├── memory/                 # FORGE.md memory and code index
-│   ├── sandbox/                # Git worktree isolation
-│   └── state/                  # Checkpoints and telemetry
-├── .forge/
-│   ├── agents/                 # Six specialized subagent definitions
-│   └── commands/               # Optional project slash commands
-├── tests/                      # 18 offline pytest modules
-├── docs/
-│   ├── ARCHITECTURE.md
-│   ├── ADRs.md
-│   └── THREAT_MODEL.md
-├── .github/workflows/
-│   └── forge-pr-review.yml
-├── sandbox/                    # FastAPI + SQLite expense-tracker demo
-├── pyproject.toml
-├── uv.lock
-├── .env.example
-└── README.md
-```
-
----
-
-## Quick Start
-
-### Prerequisites
-
-- Python 3.10–3.13
+- Python 3.12 or 3.13 (`>=3.12,<3.14`)
 - [`uv`](https://docs.astral.sh/uv/)
 - Git
+- A provider API key for live model use
+- Optional: Docker or Podman for hardened container execution
+- Optional: an E2B account/API key for cloud sandbox execution
+- Optional: `pypdf` and `python-docx` through the `documents` extra
 
-### 1. Clone and enter the repository
-
-```bash
-git clone <repository-url>
-cd forge
-```
-
-### 2. Synchronize dependencies
+### 2.2 Install
 
 ```bash
-uv sync
+uv sync --frozen
 ```
 
-### 3. Configure provider credentials
+For PDF/DOCX support:
 
-Copy the placeholder-only template:
+```bash
+uv sync --frozen --extra documents
+```
+
+### 2.3 Configure credentials
+
+Copy the example environment file.
+
+PowerShell:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+POSIX shell:
 
 ```bash
 cp .env.example .env
@@ -232,226 +86,685 @@ FORGE_FREE_TIER_PACING=1
 FORGE_MIN_REQUEST_INTERVAL_SEC=4.0
 ```
 
-Do not commit real credentials. `.env` is excluded by repository Git rules.
+Never commit real credentials. FORGE also resolves keys from the process environment and its global configuration store, and supports first-run setup:
+
+```bash
+uv run forge --setup
+```
+
+Model names and prices in repository configuration are assumptions until checked against the current provider catalog. Explicit model overrides should use models available to your account.
+
+### 2.4 Offline smoke test
+
+The explicit dry-run adapter requires no provider key:
+
+```bash
+uv run forge --dry-run
+uv run forge --dry-run -p "Explain the repository structure"
+```
+
+Dry-run is an offline stub, not evidence of live model quality.
 
 ---
 
-## CLI Usage
+## 3. Operating Modes
 
-### Run a prompt
+| Mode | Command | Purpose |
+|---|---|---|
+| Interactive TUI | `uv run forge` | Approvals, plans, slash commands, cost/model controls, rewind, memory, interruption |
+| Headless | `uv run forge -p "Review this change" --output-format stream-json` | Unattended execution with JSONL output and deterministic exit codes |
+| MCP server | `uv run forge mcp-server` | Expose FORGE tools to an IDE over stdio JSON-RPC 2.0 |
+| Dashboard | `uv run forge dashboard` | Local observability UI at `127.0.0.1:8765` by default |
 
-```bash
-uv run forge -p "Inspect the repository and fix the failing tests"
-```
-
-### Run explicitly in offline dry-run mode
-
-```bash
-uv run forge -p "Test the runtime" --dry-run
-```
-
-Dry-run mode uses an explicit stub model. It is intended for local/offline validation and unit-level CLI behavior.
-
-### Stream JSON for headless CI
-
-```bash
-uv run forge -p "Review this change for bugs and missing tests" \
-  --output-format stream-json
-```
-
-### Resume a checkpoint
-
-```bash
-uv run forge -p "Continue the implementation" --resume <session_id>
-```
-
-### Allow ASK approval in unattended mode
-
-By default, headless `ASK` decisions fail closed:
-
-```bash
-uv run forge -p "Apply the proposed fix" \
-  --allow-headless-approval
-```
-
-Use `--allow-headless-approval` only in a trusted, isolated environment. Permission rules can still deny operations, and `PLAN`/`BYPASS` behavior is governed by `PermissionEngine`.
-
-### Text output
-
-```bash
-uv run forge -p "Summarize the repository" --output-format text
-```
-
-### Select a provider or model
-
-```bash
-uv run forge -p "Implement the migration" --provider openai --model gpt-6.2-sol
-uv run forge -p "Review the architecture" --provider gemini --model gemini-3.8-flash
-uv run forge -p "Debug the failing test" --model gemini-3.6-flash
-```
-
-Provider inference accepts `gpt-*` for OpenAI and `gemini-*` for Gemini. An explicit `--provider` is not required when the model prefix is unambiguous.
-
-### Interactive model switching
-
-With no `-p`/`--prompt`, FORGE opens the interactive TUI:
-
-```bash
-uv run forge
-```
-
-Inside the TUI:
-
-```text
-/model
-/model gemini-3.6-flash
-/model openai:gpt-6.2-astra
-```
-
-`/model` lists active and available provider/model selections. Gemini free-tier models are labeled `[free-tier]`.
-
-### Exit Codes
+### 3.1 Headless exit codes
 
 | Code | Meaning |
 |---:|---|
-| `0` | Completed successfully |
-| `1` | Runtime error |
-| `2` | Turn, token, or USD limit reached |
-| `3` | Policy blocked |
-| `130` | Interrupted by user |
+| 0 | Success |
+| 1 | Runtime error |
+| 2 | Budget or turn/token limit reached |
+| 3 | Policy or hook blocked |
+| 130 | Interrupted |
+
+Example:
+
+```bash
+uv run forge -p "Fix the failing tests and summarize the diff" --output-format stream-json
+```
+
+Headless auto-verification is enabled by default. Disable it explicitly when appropriate:
+
+```bash
+uv run forge -p "Inspect only" --output-format stream-json --no-auto-verify
+```
+
+By default, unattended ASK policies do not receive interactive approval. Use `--allow-headless-approval` only in a trusted, controlled environment:
+
+```bash
+uv run forge -p "Run the approved maintenance task" --allow-headless-approval
+```
+
+`stream-json` emits structured session/result/error records. It is not live provider-token streaming and does not currently emit every intermediate tool event.
+
+### 3.2 Resume
+
+```bash
+uv run forge --resume <session-id>
+uv run forge -p "Continue the task" --resume <session-id> --output-format stream-json
+```
+
+Resume restores the recorded conversation and rewinds tracked files to the session’s checkpointed turn. It cannot recover changes that were never checkpointed.
+
+### 3.3 Dashboard
+
+```bash
+uv run forge dashboard
+uv run forge dashboard --dashboard-host 127.0.0.1 --dashboard-port 8765
+uv run forge dashboard --dashboard-session <session-id>
+```
+
+The dashboard displays turns, token use, USD cost, tool calls, subagents, and a span tree. It has no authentication or TLS. Keep it bound to localhost unless you deliberately provide an external access-control layer.
 
 ---
 
-## Testing and Quality Gates
+## 4. Architecture and Execution Authority
 
-Run the complete offline suite:
+### 4.1 Eight layers
 
-```bash
-uv run pytest --cov=src/forge
-```
-
-Generate missing-line detail:
-
-```bash
-uv run pytest --cov=src/forge --cov-report=term-missing
-```
-
-### Current verified baseline
-
-- **131 tests passed**
-- **0 skipped**
-- **88% statement coverage**
-- **18 test modules**
-- **2,774 executable statements**
-- **351 missed statements**
-
-Tests do not require live provider network calls.
-
-### Available Models
-
-#### Gemini
-
-| Model | Intended use | Quota label |
+| Layer | Modules | Responsibility |
 |---|---|---|
-| `gemini-3.8-flash` | Default free-tier coding and agentic model | `[free-tier]` |
-| `gemini-3.6-flash` | Balanced general agentic fallback | `[free-tier]` |
-| `gemini-3.5-flash-lite` | Fast high-throughput fallback | `[free-tier]` |
-| `gemini-3.1-flash-lite` | Lightweight fallback | `[free-tier]` |
-| `gemini-4-hydrogen` | Paid coding and agents | standard |
-| `gemini-4-carbon` | Paid flagship reasoning and coding | standard |
-| `gemini-4-neon` | Paid frontier complex engineering | standard |
-| `gemini-4-argon` | Paid deep-work frontier model | standard |
-| `gemini-3.1-pro-preview` | Gemini 3 Pro preview | standard |
-| `gemini-3-flash-preview` | Gemini 3 Flash preview | standard |
+| CLI and interaction | `main.py`, `runtime.py`, `cli/*`, `config_store.py` | Modes, composition, TUI/headless behavior, Git/PR helpers, commands and skills |
+| Orchestration | `orchestrator/*` | Agent loop, routing, providers, plans, subagents, verification, CrewAI phases |
+| Tools and MCP | `tools/*`, `mcp/mcp_bridge.py` | Typed tools, parallel dispatch, artifacts, MCP client/server |
+| Policy and security | `policy/*` | Permissions, shell analysis, hooks, redaction |
+| Context engineering | `context/engine.py` | Token accounting, compaction, output truncation, artifacts, cache-prefix metrics |
+| Memory and indexing | `memory/*` | `FORGE.md` hierarchy, incremental index, symbol/reference/lexical search |
+| Sandbox and worktrees | `sandbox/*` | Local/container/E2B execution, egress/path policy, worktree isolation and merging |
+| State and telemetry | `state/*` | Checkpoints, rewind/resume, transcripts, spans, optional OTel, dashboard |
 
-#### OpenAI
+### 4.2 CrewAI backbone with FORGE-owned execution
 
-| Model | Intended use |
+FORGE uses real CrewAI `Flow` and `Crew` constructs in `src/forge/orchestrator/crewai_flow.py`:
+
+```text
+prepare -> execute -> verify
+```
+
+However, FORGE intentionally retains authority over:
+
+- the model → tool → observation loop;
+- model routing and provider calls;
+- tools and edits;
+- permissions and hooks;
+- budgets and cost metering;
+- sandbox actions;
+- context compaction;
+- verification;
+- checkpoints and recovery.
+
+`ForgeManagedLLM` fails closed, preventing hidden CrewAI model calls. `ForgeCrew.kickoff()` delegates execution back to FORGE. CrewAI memory, planning, cache, tracing, tools, and delegation are disabled. ADR-001 explains this architecture.
+
+The default `ForgeRuntime.run()` uses the FORGE-owned loop. `run_with_crewai()` provides the opt-in CrewAI phase path.
+
+### 4.3 End-to-end flow
+
+1. Resolve credentials, workspace configuration, permission mode, and sandbox backend.
+2. Load memory, index, subagents, commands, skills, hooks, and MCP servers.
+3. Register typed tools with JSON Schemas and policy target extractors.
+4. Assemble a stable system prompt and dynamic workspace context.
+5. Route the model request with pacing, cooldown, retry/failover, and budget reservation.
+6. Redact configured and recognized secrets immediately before provider dispatch.
+7. Validate tool arguments, evaluate permissions/hooks, and execute approved tools.
+8. Dispatch independent tools in parallel within bounded concurrency.
+9. Return structured observations; truncate large outputs and retain full artifacts.
+10. Compact context at the configured threshold while preserving goal/plan/decisions/errors.
+11. Collect Bash side effects and save content-addressed checkpoints.
+12. Run configured verification where the workflow enables it.
+13. Record local spans and hash-chained JSONL events; optionally emit OpenTelemetry spans.
+
+---
+
+## 5. Core Tools
+
+FORGE registers 20 built-in tools:
+
+| Tool | Purpose |
 |---|---|
-| `gpt-6.2-sol` | Default coding and agent model |
-| `gpt-6.2-astra` | Flagship frontier reasoning and coding |
-| `gpt-6.1-terra` | Fast mid-tier reasoning and writing |
-| `gpt-6-luna` | Ultra-cheap high-volume model |
-| `gpt-6.1-sol` | Previous-generation Sol |
-| `gpt-6-sol` | Previous-generation Sol |
-| `gpt-6-astra` | Previous-generation Astra |
+| `Read` | Read text, images, notebooks, PDF, or DOCX |
+| `Write` | Create or replace a text file with stale-write protection |
+| `Edit` | Apply one unique exact-string replacement |
+| `MultiEdit` | Validate and apply multiple edits in one atomic write |
+| `NotebookEdit` | Replace, insert, or delete notebook cells |
+| `NotebookExecute` | Execute all Python code cells in a subprocess |
+| `Bash` | Run persistent shell commands with timeout/background support |
+| `BashJobStatus` | Poll or stop a background Bash job |
+| `WebFetch` | Fetch allowlisted web content as untrusted data |
+| `Glob` | Find workspace files by glob |
+| `Grep` | Search file contents with ripgrep or Python fallback |
+| `TodoWrite` | Update the live persisted task list |
+| `ReadArtifact` | Retrieve a full truncated tool output |
+| `SymbolSearch` | Find definitions, references, or lexically relevant files |
+| `GitBranch` | Create a local branch |
+| `GitCommit` | Commit changes with a supplied or generated message |
+| `GitDraftPR` | Build a safe draft-PR command for review |
+| `GitCreatePR` | Preview or create a GitHub PR through `gh` after approval |
+| `LoadSkill` | Load a lazy skill’s full instructions |
+| `DelegateSubagent` | Run an isolated configured subagent and return its summary |
 
-### Gemini Free-Tier Rotation
+Every tool has a typed input schema and structured result/error behavior. Existing-file edits require a prior read and matching content hash. `Edit` refuses non-unique matches. `MultiEdit` validates all operations before writing.
 
-FORGE tracks cooldown separately for each of the four free-tier Gemini models. A Gemini HTTP 429 or `RESOURCE_EXHAUSTED` response:
+---
 
-1. Cools down only the model that returned 429.
-2. Honors `Retry-After` when provided.
-3. Uses 15s → 30s → 60s-style exponential backoff for short cooldowns.
-4. Applies a longer cooldown for retry-after values over 300 seconds or daily/quota-exceeded messages.
-5. Rotates to the next non-cooled-down free-tier model.
-6. If every free-tier model is cooling down, waits up to a safe 65-second cap for the shortest remaining cooldown.
+## 6. TUI, Plan Mode, Commands, and Skills
 
-Proactive pacing is enabled by default:
+### 6.1 TUI commands
+
+| Command | Behavior |
+|---|---|
+| `/help` | Show commands |
+| `/plan` | Toggle read-only Plan Mode |
+| `/rewind [turn]` | Restore a checkpoint turn |
+| `/remember <note>` | Save a repository memory note |
+| `/cost` | Display token and USD usage |
+| `/model [provider:model]` | Display or change the active model |
+| `/login`, `/keys` | Add or update provider credentials |
+| `/clear` | Clear conversation context |
+| `/exit`, `/quit` | Exit FORGE |
+
+Custom commands in `.forge/commands/*.md` also appear in help and support `$ARGUMENTS` expansion.
+
+### 6.2 Plan Mode
+
+Plan Mode permits read-only exploration and ends with a written plan. The user can approve, edit, or reject it before changes are made. Approval converts the plan into live TodoWrite state. Rejection leaves Plan Mode active.
+
+Recommended for:
+
+- unfamiliar repositories;
+- cross-cutting refactors;
+- dependency migrations;
+- high-risk changes;
+- work requiring explicit user agreement.
+
+### 6.3 Interruption
+
+Press `Esc` or `Ctrl+C` during a run. FORGE:
+
+- sets the shared cancellation event;
+- stops active foreground Bash processes and background jobs;
+- uses OS process-tree termination where supported;
+- prevents a subsequent model turn after cancellation;
+- collects discovered Bash workspace changes for checkpointing.
+
+This is strong mid-tool interruption. Provider calls are non-streaming, so literal mid-token interruption is not available. Arbitrary external side effects are not rolled back.
+
+### 6.4 Lazy skills
+
+Skill frontmatter is indexed without loading the full body into context. `LoadSkill` retrieves the instructions when needed, and loaded bodies are cached for the session. This keeps prompts smaller and supports project-specific workflows.
+
+---
+
+## 7. Subagents, Worktrees, and Merge Handling
+
+Six roles ship in `.forge/agents/`:
+
+- Explorer;
+- Architect;
+- Implementer;
+- Tester;
+- Reviewer;
+- Security Auditor.
+
+Each role is Markdown with YAML frontmatter declaring description, model, tools, and prompt. Subagents run with fresh contexts, bounded concurrency, and summary-only return to the orchestrator.
+
+Implementer subagents receive separate Git worktrees under `.forge/worktrees`. Merge operations are serialized. FORGE automatically resolves only changes it can prove trivial or non-overlapping. It escalates:
+
+- overlapping semantic edits;
+- binary conflicts;
+- add/delete conflicts;
+- rename/mode/type conflicts;
+- symlink conflicts;
+- malformed conflict markers;
+- repository escapes.
+
+If resolution or commit fails, FORGE aborts the merge and preserves the conflict worktree/branch for inspection. Pre-existing user merges are never silently resolved or aborted.
+
+**Boundaries:** only implementers receive worktrees by default; other roles may write in the main workspace if their toolset permits. Parent cancellation is not propagated to every subagent. Default role dispatch does not guarantee that every declared role model is used.
+
+---
+
+## 8. Sandboxes and Egress
+
+### 8.1 Backend selection
+
+Set the backend in `.env` or the process environment:
+
+```dotenv
+FORGE_SANDBOX_BACKEND=local
+```
+
+Supported values:
+
+| Backend | Behavior | Security posture |
+|---|---|---|
+| `local` | Host process execution with policy/preflight checks | Default; not a hard OS sandbox |
+| `docker` | Hardened Docker container | Requires Docker; stronger isolation |
+| `podman` | Hardened Podman container | Requires Podman; stronger isolation |
+| `e2b` | Remote per-command E2B sandbox | Requires E2B key/SDK/network; fake-SDK tests only locally |
+| `auto` | Probe Docker/Podman, then fall back | Convenience mode; may silently use local |
+
+Container hardening includes no network, dropped capabilities, `no-new-privileges`, a PID limit, read-only root filesystem, noexec `/tmp`, and a writable workspace bind mount. The default image is `python:3.12-slim`; use a custom image/template when other toolchains are required.
+
+### 8.2 Egress policy
+
+FORGE validates allowlisted hosts, resolves DNS, rejects private/loopback/link-local/metadata/non-global addresses, restricts schemes and ports, rejects credential-bearing URLs, and revalidates redirects. `WebFetch` pins the validated DNS result and wraps retrieved content as untrusted.
+
+Network egress is allowlist-oriented, but local proxy/process controls are not a comprehensive enforcement boundary. Use a hardened backend for untrusted or high-risk execution.
+
+### 8.3 E2B configuration
+
+```dotenv
+FORGE_SANDBOX_BACKEND=e2b
+E2B_API_KEY=your-e2b-api-key
+E2B_TEMPLATE=
+E2B_TIMEOUT_SEC=300
+FORGE_E2B_FALLBACK=none
+```
+
+`E2B_TIMEOUT_SEC` must be between 1 and 86,400 seconds. `FORGE_E2B_FALLBACK` accepts `none`, `local`, `docker`, or `podman`.
+
+E2B behavior:
+
+- creates one remote sandbox per command;
+- uploads eligible workspace files to `/workspace`;
+- excludes VCS data, environments, dependencies, caches, `.forge`, build outputs, `.env*`, common credentials, private-key suffixes, and symlinks;
+- limits transfer to 2,000 files, 1 MiB per file, and 32 MiB total;
+- filters secret-like environment variables;
+- applies remote outbound allow/deny policy;
+- synchronizes eligible changes back using uploaded SHA-256 digests;
+- detects concurrent local modification;
+- deletes remotely deleted files only if local content still matches the uploaded digest;
+- tears down the remote sandbox after synchronization.
+
+The local E2B tests use a fake SDK. Live creation, templates, IAM, quotas, network policy, cancellation, and teardown require external validation. Large or dependency-heavy workspaces may exceed transfer limits. Explicit local fallback weakens isolation and should be a deliberate operational choice.
+
+---
+
+## 9. Context, Memory, Artifacts, and Recovery
+
+### 9.1 Context compaction
+
+Defaults:
+
+- 128,000-token context window;
+- 80% compaction threshold;
+- 4,000-character tool-output truncation.
+
+Compaction preserves the goal, plan, key decisions, unresolved errors, and recent messages. The default older-history summary is shallow unless a summarizer is supplied.
+
+Exact token counts depend on provider usage data and tokenizer availability. Local cache-prefix counters do not prove provider cache hits.
+
+### 9.2 Artifact offloading
+
+Large tool output is truncated in the prompt while the full copy is stored under a SHA-256-prefixed artifact ID. Use `ReadArtifact` to retrieve it. Artifacts are plaintext and are not protected with checkpoint-style atomic/fsync writes.
+
+### 9.3 `FORGE.md` and `/remember`
+
+Memory is hierarchical:
+
+```text
+global -> repository -> subdirectory
+```
+
+Use `/remember` for durable project guidance. The manager supports global/repository/subdirectory scopes; the current TUI command saves repository scope. Runtime loading is normally rooted at the repository unless explicitly targeted at a subdirectory.
+
+### 9.4 Code index
+
+- Python: tree-sitter definitions and references.
+- Notebooks: source indexing.
+- JS/TS/Go/Java/Rust: generic definition extraction and broad identifier references.
+- Updates: incremental SHA-256 change detection and deletion pruning.
+- Search: lexical token cosine similarity, not neural embeddings.
+
+The index is in-memory. No persisted vector database or measured 100k-LOC `<300 ms` result is established.
+
+### 9.5 Checkpoints, rewind, and resume
+
+Checkpoints use SHA-256 content-addressed file blobs and atomic metadata replacement. Bash side effects are collected after foreground/background completion, polling, stopping, eviction, and interrupt cleanup when workspace confinement is enabled.
+
+Workspace scanning is bounded to 10,000 entries, 5,000 files, 1 MiB per file, and 32 MiB total. It excludes VCS data, dependencies, caches, build outputs, `.forge`, secrets, and temporary files. Incomplete scans fail safely rather than reporting false deletions.
+
+Use `/rewind [turn]` to restore tracked files and conversation state. Use `--resume <session-id>` to continue a saved session.
+
+**Boundary:** not every external edit, excluded file, oversized file, or post-checkpoint write is recoverable. Rewind does not preserve all original metadata/modes and has no retention policy.
+
+---
+
+## 10. Images, PDF/DOCX, and Notebooks
+
+### 10.1 Reading files
+
+| Type | Support |
+|---|---|
+| Text | Strict UTF-8, line ranges, unchanged-read cache marker |
+| PNG/JPEG/WebP/GIF | Metadata and base64 data URI, up to 8 MiB |
+| `.ipynb` | Cell index/type/source/execution count/outputs |
+| PDF | Optional `pypdf`; up to 200,000 extracted characters |
+| DOCX | Optional `python-docx`; paragraph-focused extraction |
+
+Install document support:
+
+```bash
+uv sync --frozen --extra documents
+```
+
+DOCX extraction does not comprehensively include tables, headers, footers, or embedded images. Unsupported binary text returns a structured unreadable-binary result. Actual image understanding depends on the selected provider’s multimodal support.
+
+### 10.2 Cell-by-cell notebook editing
+
+Ask FORGE to inspect the notebook before editing. `NotebookEdit` supports zero-based operations:
+
+- `replace` an existing cell;
+- `insert` at `0..len(cells)`;
+- `delete` an existing cell.
+
+It enforces read-before-write and stale-hash checks. Replacing code clears outputs and resets execution count when the source changes. Notebook JSON is rewritten atomically.
+
+### 10.3 Notebook execution
+
+`NotebookExecute` runs all code cells in one Python subprocess and shared namespace. It captures stdout, stderr, exception type/message/traceback, supports stop-on-error and a 1–300 second timeout, preflights visible network activity, uses the configured sandbox, and terminates the process tree on timeout.
+
+It is not Jupyter. There is no cell selection, interactive execution, rich MIME/widget capture, non-Python kernel support, persisted output execution, or inherited parent cancellation.
+
+Practical workflow:
+
+1. Read the notebook and identify target cells.
+2. Edit only the necessary cells.
+3. Execute all code cells.
+4. Inspect captured output and exceptions.
+5. Re-edit and rerun until deterministic checks pass.
+
+---
+
+## 11. Model Routing, Free Tier, Paid Routes, and Cost
+
+### 11.1 Gemini free-tier rotation
+
+Configured free-tier models:
+
+1. `gemini-3.8-flash`
+2. `gemini-3.6-flash`
+3. `gemini-3.5-flash-lite`
+4. `gemini-3.1-flash-lite`
+
+FORGE rotates away from cooling models, handles `Retry-After`, applies quota/daily cooldowns, and uses jittered retry/failover. Default minimum pacing is four seconds per free-model request.
+
+Environment controls:
 
 ```dotenv
 FORGE_FREE_TIER_PACING=1
 FORGE_MIN_REQUEST_INTERVAL_SEC=4.0
 ```
 
-Set `FORGE_FREE_TIER_PACING=0` for paid Gemini accounts or when client-side pacing is not desired.
-
----
-
-## Sample Application
-
-The [`sandbox/`](sandbox/) directory contains a Personal Expense Tracker built with:
-
-- FastAPI
-- SQLAlchemy
-- SQLite
-- HTML, CSS, and vanilla JavaScript
-- pytest
-- Docker and Docker Compose
-
-Security-related sample configuration includes:
-
-- `ALLOWED_ORIGINS` environment-variable CORS configuration
-- Default origin `http://localhost:8000`
-- Credentials disabled in CORS middleware
-- Non-root Docker user `forge`
-- Health check for `/api/summary`
-
-Run locally from `sandbox/`:
+To retain rotation, prefer selecting the Gemini provider without unnecessarily pinning one model:
 
 ```bash
-cd sandbox
-python -m pip install -r requirements.txt
-pytest -v
-uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
+uv run forge --provider gemini
 ```
 
-Open `http://localhost:8000`.
+Cooldown behavior includes `Retry-After` capped at 3,600 seconds, a one-hour daily/quota cooldown, and shorter exponential cooldowns for other failures. Exact provider quotas and model availability must be checked against your account.
 
-Run with Docker Compose:
+### 11.2 Paid routes
+
+Select a paid or alternative model explicitly:
 
 ```bash
-cd sandbox
-docker compose up --build
+uv run forge --provider openai --model gpt-6.2-sol
+uv run forge --provider gemini --model gemini-4-carbon
 ```
 
-The demo is suitable for local validation and architecture demonstration, not as an internet-facing production service without authentication, authorization, TLS, rate limiting, migration, and backup hardening.
+These names are repository configuration examples, not a guarantee of current availability or pricing. Verify the provider catalog and your account before use.
+
+### 11.3 Budget and `/cost`
+
+Default loop limits:
+
+- 35 turns;
+- 500,000 tokens;
+- $0.60 hard local cost cap.
+
+The cost meter reserves estimated spend before provider dispatch and commits reported usage afterward. Use `/cost` in the TUI to inspect tokens and USD spend.
+
+The cap is a local control, not a guarantee against provider billing for lost responses or underreported usage. The $0.321650 benchmark mean is synthetic fixture accounting, not a live-cost promise.
+
+### 11.4 Practical workflow for large tasks
+
+1. Start in Plan Mode and approve a concrete plan.
+2. Split independent work into bounded subagent tasks.
+3. Use implementer worktrees for parallel writers.
+4. Keep tool output offloaded through artifacts.
+5. Monitor `/cost`, turns, and token use.
+6. Use checkpoints before risky changes.
+7. Prefer free-tier routing for exploration; reserve paid routes for difficult reasoning or implementation where appropriate.
+8. Run verification and review the diff before committing or opening a PR.
+9. Rewind to a known-good checkpoint if an approach fails.
 
 ---
 
-## Documentation
+## 12. Verification, Git, Hooks, MCP, and Telemetry
 
-- [System architecture](docs/ARCHITECTURE.md)
-- [Architecture decision records](docs/ADRs.md)
-- [STRIDE threat model](docs/THREAT_MODEL.md)
-- [Maintainer and coding-agent guide](AGENTS.md)
-- [GitHub Actions PR review workflow](.github/workflows/forge-pr-review.yml)
-- [Runtime composition root](src/forge/runtime.py)
+### 12.1 Self-verification
+
+The verifier detects conventional commands for:
+
+- Python;
+- Node/TypeScript;
+- Go;
+- Maven/Gradle;
+- Cargo;
+- .NET.
+
+It executes through the configured sandbox, captures exit code/stdout/stderr and a Git diff summary, and stops at the first failed stage. Runtime-level verification can drive bounded fix attempts.
+
+Headless runs use the runtime adapter by default. Ordinary TUI runs do not automatically invoke the runtime post-run verification pass. If no commands are detected, runtime verification is skipped; direct `verify_once()` reports failure.
+
+Always inspect the final command output and diff before treating a change as correct.
+
+### 12.2 Git and pull requests
+
+FORGE can create branches, commit with generated messages, and prepare/create draft PRs. Force-push is rejected. `GitCreatePR` uses `gh` with validated fields, a body passed through stdin, a timeout, and structured errors such as `GH_NOT_INSTALLED`, `GH_AUTH_REQUIRED`, and `GH_TIMEOUT`.
+
+PR creation defaults to draft and dry-run. Live creation requires explicit approval, installed/authenticated `gh`, network access, and a suitable repository remote.
+
+### 12.3 Lifecycle hooks
+
+Six events are supported:
+
+- `SessionStart`
+- `UserPromptSubmit`
+- `PreToolUse`
+- `PostToolUse`
+- `Stop`
+- `SubagentStop`
+
+Hooks receive JSON on stdin. Exit code 2 blocks the action and passes stderr back as feedback. Timeout blocks. Hook commands are preflighted but execute on the host, not inside the container/E2B wrapper.
+
+### 12.4 MCP client
+
+Configure `.forge/mcp.json` or `.forge/settings.json`:
+
+```json
+{
+  "mcpServers": {
+    "example-stdio": {
+      "command": ["your-mcp-server", "--stdio"],
+      "env": {},
+      "timeoutSeconds": 15
+    },
+    "example-http": {
+      "url": "https://example.com/mcp",
+      "transport": "streamable-http",
+      "headers": {},
+      "timeoutSeconds": 15
+    }
+  }
+}
+```
+
+Remote tools become `mcp_<server>_<tool>` and remain subject to FORGE permissions. Supported protocol versions are `2024-11-05`, `2025-03-26`, and `2025-06-18`.
+
+The client supports stdio and HTTP/Streamable HTTP with JSON/SSE responses and session IDs. It does not implement the complete MCP resources/prompts/sampling surface, automatic reconnect, or robust stdio read-timeout/process-tree cleanup.
+
+### 12.5 MCP server
+
+```bash
+uv run forge mcp-server
+```
+
+FORGE exposes initialization, tool listing, and tool calls over newline-delimited stdio JSON-RPC 2.0. The server uses a dry-run runtime. ASK-mode operations are denied because there is no interactive approval callback.
+
+### 12.6 Telemetry and OpenTelemetry
+
+FORGE records hash-chained JSONL transcripts and local nested spans. The dashboard replays local state for observability.
+
+An optional OpenTelemetry adapter can emit spans when a compatible tracer/provider is already configured or injected. It preserves parent relationships, duration, and status, and redacts attributes/error descriptions. Automatic mode honors `OTEL_SDK_DISABLED=true`; FORGE does not initialize a provider merely because a proxy provider exists.
+
+Transcript event payloads are not universally redacted, and records are flushed but not fsynced. Treat local transcripts as sensitive operational data.
 
 ---
 
-## Known Boundaries
+## 13. Using FORGE Across Domains
 
-FORGE provides policy enforcement and workspace containment, but it does not by itself provide an OS/container sandbox for the host. Shell execution remains a security-sensitive boundary and should be isolated in a container or restricted worker for production use.
+### 13.1 Frontend and UI
 
-Live provider and MCP behavior should be validated against the target provider/server before operational deployment.
+FORGE can work with React, Next.js, Vue, Angular, Svelte, TypeScript/JavaScript, HTML, CSS, and Tailwind. It can inspect components/routes, edit source and styles, add tests, and run lint/typecheck/test/build commands when the toolchain is available.
+
+**Boundary:** no built-in browser automation, screenshots, accessibility audit, computed-style inspection, or visual-diff testing. Compiling successfully does not prove visual correctness. Supply browser validation externally or through an explicitly configured MCP capability.
+
+### 13.2 Backend and APIs
+
+Use FORGE to trace handlers, schemas, middleware, persistence, configuration, and tests across Python, Node/TypeScript, Go, Java, and .NET projects. It can implement changes, run detected tests, and delegate security review.
+
+Live service behavior, authentication, databases, and third-party APIs require explicit commands, credentials, network policy, and external validation.
+
+### 13.3 DevOps and CI/CD
+
+FORGE can edit workflows, Dockerfiles, scripts, infrastructure definitions, and deployment documentation; run local checks; create branches/commits; and prepare approved draft PRs.
+
+It does not deploy infrastructure or mutate cloud accounts automatically. Live CI and cloud services remain external. The repository includes a GitHub Actions PR-review workflow with a Linux/macOS/Windows matrix and an 85% coverage gate; this audit did not independently rerun that hosted matrix.
+
+### 13.4 Machine learning
+
+Use FORGE for training/evaluation code, data loaders, configuration, experiment scripts, tests, and notebooks. It can run Python checks and notebook code, inspect outputs, and delegate architecture/review tasks.
+
+GPUs, CUDA, domain frameworks, experiment tracking, model registries, dataset licenses, and large artifacts are external. The default container image does not include them.
+
+### 13.5 Data pipelines
+
+FORGE can edit ingestion, transformation, validation, orchestration, schema, and test code; trace data flow; and run local pipeline commands.
+
+It has no universal connector for every database, warehouse, stream, or orchestrator. Live data access depends on installed tools, credentials, network allowlists, and approval. Large datasets should remain outside prompt/artifact context.
+
+### 13.6 Any language or framework
+
+General file, shell, Git, search, planning, checkpoint, and delegation mechanics are language-agnostic. FORGE can edit and execute any language whose toolchain is installed and permitted.
+
+Parser/verifier support is not uniform:
+
+- Python has tree-sitter structural indexing.
+- JS/TS/Go/Java/Rust have generic extraction.
+- Other languages rely on file/search/lexical navigation.
+- Verification conventions cover Python, Node, Go, Java, Cargo, and .NET.
+- Custom container images or E2B templates may be required.
+
+---
+
+## 14. Testing, Benchmarks, and Mutation Evidence
+
+Run the complete offline suite:
+
+```bash
+uv run pytest tests/ --cov=src/forge
+```
+
+Focused Phase 5 checks:
+
+```bash
+uv run pytest tests/test_phase5_checkpoints.py -q
+uv run pytest tests/test_phase5_e2b.py tests/test_phase5_interrupt.py tests/test_phase5_merge.py -q
+uv run pytest tests/test_red_team_40_attacks.py tests/test_chaos_scenarios.py -q
+```
+
+Evidence artifacts:
+
+- `mutation-report.json`: 205 mutants, 130 killed, 75 survived, 63.41%.
+- `benchmarks/results/offline-fixture.json`: synthetic 100-task fixture results and fingerprints.
+- `tests/cassettes/`: recorded offline provider fixtures.
+- `docs/RED_TEAM_REPORT.md`: local 40-attack corpus report.
+- `docs/THREAT_MODEL.md`: security model and boundaries.
+
+Mutation testing targets only `policy/permissions.py`, `tools/base.py`, `orchestrator/plan_mode.py`, and `context/engine.py`. The aggregate passes, but the context engine’s targeted score is 43.06%; this is not whole-repository mutation coverage.
+
+Official NDV-Bench and SWE-bench Verified runs require their real datasets, hidden tests, live execution, and current pricing. The included fixtures do not substitute for them.
+
+---
+
+## 15. Honest Strengths and Boundaries
+
+### 15.1 Strengths
+
+- Broad, typed tool surface with structured errors.
+- Read-before-write and stale-content protection.
+- Real process-tree interruption and cleanup tests.
+- Real Git worktree/merge rollback tests.
+- Scoped permissions, shell analysis, hooks, and redaction.
+- Bounded parallelism, budgets, retries, cooldowns, and failover.
+- Context compaction, artifact retrieval, memory, and incremental indexing.
+- Content-addressed checkpoints, rewind, resume, and a real mid-edit kill test.
+- Real CrewAI backbone with explicit FORGE authority.
+- MCP client/server, local dashboard, JSONL replay, and optional OTel.
+- Strong offline regression and security-corpus results.
+
+### 15.2 Limitations
+
+- No provider-token streaming or true mid-token interruption.
+- Local execution is not a hard security sandbox.
+- Exact provider token/cache requirements are not fully proven.
+- Lexical search is not a true embedding index; 100k-LOC latency is unmeasured.
+- Checkpoint coverage is bounded and cannot recover never-saved changes.
+- Only implementers are worktree-isolated by default.
+- Subagent/notebook cancellation is not fully inherited.
+- Ordinary TUI runs do not automatically invoke runtime post-verification.
+- No browser rendering or visual-diff workflow.
+- Notebook execution is Python subprocess execution, not Jupyter.
+- MCP and OpenTelemetry are protocol subsets with external conformance pending.
+- E2B tests use a fake SDK; live cloud behavior is unverified.
+- Provider catalogs/prices and hosted three-OS CI require current external validation.
+- Official benchmarks and the D6 demo video are not established by this repository audit.
+
+---
+
+## 16. `NDV-SRS-2026-007` Alignment
+
+| Requirement group | Current posture |
+|---|---|
+| FR-01 loop/limits/interruption | Partial: strong mid-tool, no mid-token stream |
+| FR-02 tools | Met in local scope |
+| FR-03 stale writes | Met |
+| FR-04 permissions | Partial parser/isolation boundaries |
+| FR-05 Plan Mode | Met |
+| FR-06 subagents | Partial role model/isolation/cancellation boundaries |
+| FR-07 worktrees/merge | Met for tested safe cases; semantic conflicts escalate |
+| FR-08 context/tokens/cache | Partial |
+| FR-09 memory/index | Partial embedding/performance evidence |
+| FR-10 checkpoints/recovery | Partial crash/scope boundaries |
+| FR-11 hooks | Met in tested scope |
+| FR-12 MCP | Partial protocol/conformance |
+| FR-13 verification | Partial across workflows |
+| FR-14 headless/CI/Git | Met locally; hosted CI external |
+| FR-15 routing/cost | Met in code/tests; live validation external |
+| FR-16 commands/skills | Met |
+| FR-17 OTel/transcript/dashboard | Partial OTel conformance |
+
+The assignment’s automatic-fail rule makes every MUST material. Local test success and fixture benchmark success should be presented alongside their boundaries, not as substitutes for hidden tests, official datasets, live services, or the required demo video.
+
+For the exhaustive analysis, coverage table, chaos evidence, D1–D6 status, grading comparison, and prioritized closure plan, see [`Report.md`](../Report.md).

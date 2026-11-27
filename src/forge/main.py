@@ -1,9 +1,20 @@
 import sys
 import os
 from pathlib import Path
+from typing import Optional
 from forge.cli.headless import ForgeExitCode, build_cli_parser, infer_provider_from_model, run_headless
 from forge.runtime import ForgeRuntime
 from forge.config_store import GlobalConfigStore
+
+
+class _RuntimeRunAdapter:
+    """Route headless execution through runtime-level verification when enabled."""
+
+    def __init__(self, runtime: ForgeRuntime) -> None:
+        self.runtime = runtime
+
+    def run(self, user_goal: str, initial_messages=None):
+        return self.runtime.run(user_goal, initial_messages=initial_messages)
 
 
 def _is_valid_api_key(value: str | None) -> bool:
@@ -57,9 +68,83 @@ def _has_valid_configured_key(
     return False
 
 
+def run_mcp_server(workspace_root: Optional[Path] = None) -> int:
+    """Expose FORGE's registry to IDEs over newline-delimited stdio JSON-RPC."""
+    try:
+        runtime = ForgeRuntime(
+            workspace_root=workspace_root or Path.cwd(),
+            dry_run=True,
+            auto_verify=False,
+        )
+    except PermissionError as error:
+        print(str(error), file=sys.stderr)
+        return int(ForgeExitCode.POLICY_BLOCKED)
+    except (RuntimeError, OSError, ValueError) as error:
+        print(str(error), file=sys.stderr)
+        return int(ForgeExitCode.RUNTIME_ERROR)
+    try:
+        runtime.mcp_server.serve_stdio(sys.stdin, sys.stdout)
+    except KeyboardInterrupt:
+        return int(ForgeExitCode.INTERRUPTED)
+    finally:
+        close_clients = getattr(runtime, "close_mcp_clients", None)
+        if close_clients is not None:
+            close_clients()
+    return int(ForgeExitCode.SUCCESS)
+
+
+def run_dashboard(
+    workspace_root: Optional[Path] = None,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    session_id: Optional[str] = None,
+) -> int:
+    """Serve the local, file-backed FORGE observability dashboard."""
+    from forge.state.dashboard import ForgeDashboardServer
+
+    root = (workspace_root or Path.cwd()).resolve()
+    if session_id and (
+        session_id in {".", ".."}
+        or any(char in session_id for char in ("/", "\\", "\x00", ":"))
+    ):
+        print("Dashboard session ID must be a single path component.", file=sys.stderr)
+        return int(ForgeExitCode.RUNTIME_ERROR)
+
+    server: Optional[ForgeDashboardServer] = None
+    try:
+        transcript_root = root / ".forge" / "transcripts"
+        if session_id:
+            server = ForgeDashboardServer(
+                transcript_path=transcript_root / f"{session_id}.jsonl",
+                host=host,
+                port=port,
+            )
+        else:
+            server = ForgeDashboardServer(transcript_dir=transcript_root, host=host, port=port)
+        print(f"FORGE dashboard: {server.url}", file=sys.stderr, flush=True)
+        server.serve_forever()
+    except KeyboardInterrupt:
+        return int(ForgeExitCode.INTERRUPTED)
+    except (OSError, ValueError) as error:
+        print(str(error), file=sys.stderr)
+        return int(ForgeExitCode.RUNTIME_ERROR)
+    finally:
+        if server is not None:
+            server.server_close()
+    return int(ForgeExitCode.SUCCESS)
+
+
 def run(argv: list[str] | None = None) -> int:
     parser = build_cli_parser()
     args = parser.parse_args(argv)
+    if args.mcp_server or args.command == "mcp-server":
+        return run_mcp_server()
+    if args.dashboard or args.command == "dashboard":
+        return run_dashboard(
+            host=args.dashboard_host,
+            port=args.dashboard_port,
+            session_id=args.dashboard_session,
+        )
     selected_provider = args.provider
     if args.model and selected_provider is None:
         selected_provider = infer_provider_from_model(args.model)
@@ -87,19 +172,26 @@ def run(argv: list[str] | None = None) -> int:
                 provider=selected_provider,
                 model=args.model,
                 config_store=config_store,
+                auto_verify=args.auto_verify and not dry_run,
             )
-        except RuntimeError as err:
+        except (RuntimeError, PermissionError) as err:
+            error_code = (
+                ForgeExitCode.POLICY_BLOCKED
+                if isinstance(err, PermissionError)
+                else ForgeExitCode.RUNTIME_ERROR
+            )
             if args.output_format == "stream-json":
                 print(
-                    '{"type":"error","code":"RUNTIME_ERROR","message":"'
+                    '{"type":"error","code":"'
+                    + error_code.name
+                    + '","message":"'
                     + str(err).replace('"', '\\"')
                     + '"}'
                 )
             else:
                 print(str(err), file=sys.stderr)
-            return int(ForgeExitCode.RUNTIME_ERROR)
+            return int(error_code)
 
-        loop = runtime.create_loop()
         initial_messages = None
         if args.resume:
             try:
@@ -116,6 +208,9 @@ def run(argv: list[str] | None = None) -> int:
                     print(str(err), file=sys.stderr)
                 return int(ForgeExitCode.RUNTIME_ERROR)
 
+        loop = runtime.create_loop()
+        if getattr(runtime, "auto_verify", False):
+            loop = _RuntimeRunAdapter(runtime)
         return int(run_headless(
             loop,
             prompt=args.prompt,
@@ -132,6 +227,7 @@ def run(argv: list[str] | None = None) -> int:
             workspace_root=Path.cwd(),
             config_store=config_store,
             dry_run=dry_run,
+            auto_verify=args.auto_verify and not dry_run,
         )
         tui = ForgeInteractiveTUI(runtime=runtime, dry_run=dry_run)
         return tui.run()
@@ -151,6 +247,7 @@ def run(argv: list[str] | None = None) -> int:
                 workspace_root=Path.cwd(),
                 config_store=config_store,
                 dry_run=False,
+                auto_verify=args.auto_verify,
             )
             if args.resume:
                 try:
@@ -172,6 +269,7 @@ def run(argv: list[str] | None = None) -> int:
             provider=selected_provider,
             model=args.model,
             config_store=config_store,
+            auto_verify=args.auto_verify and not dry_run,
         )
         if args.resume:
             _, state = runtime.resume(args.resume)
@@ -188,6 +286,9 @@ def run(argv: list[str] | None = None) -> int:
 
         tui = ForgeInteractiveTUI(runtime=runtime, dry_run=dry_run)
         return tui.run()
+    except PermissionError as err:
+        print(str(err), file=sys.stderr)
+        return int(ForgeExitCode.POLICY_BLOCKED)
     except RuntimeError as err:
         if not dry_run and (
             "No model provider configured" in str(err)
@@ -199,6 +300,7 @@ def run(argv: list[str] | None = None) -> int:
                 workspace_root=Path.cwd(),
                 config_store=config_store,
                 dry_run=False,
+                auto_verify=args.auto_verify,
             )
             tui = ForgeInteractiveTUI(runtime=runtime, dry_run=False)
             return tui.run()

@@ -1,6 +1,7 @@
 import pytest
 import os
-from forge.orchestrator.loop import ModelTurnResponse
+import urllib.error
+from forge.orchestrator.loop import LoopLimits, ModelTurnResponse
 from forge.orchestrator.model_router import (
     BudgetExceededError,
     CostMeter,
@@ -9,6 +10,10 @@ from forge.orchestrator.model_router import (
     ProviderError,
     GEMINI_FREE_TIER_MODELS,
 )
+from forge.orchestrator.subagents import SubagentScheduler, SubagentSpec, SubagentTask
+from forge.policy.permissions import PermissionEngine, PermissionMode
+from forge.runtime import ForgeRuntime
+from forge.tools.registry import ToolRegistry
 
 
 def test_router_retries_429_with_backoff_and_fails_over():
@@ -47,6 +52,122 @@ def test_router_retries_429_with_backoff_and_fails_over():
     assert "openai: $0.0200" in router.cost_meter.format_report()
 
 
+@pytest.mark.parametrize(
+    "error_factory",
+    [
+        pytest.param(
+            lambda: ConnectionResetError(10054, "An existing connection was forcibly closed"),
+            id="connection-reset",
+        ),
+        pytest.param(
+            lambda: OSError(10054, "[WinError 10054] The remote host closed the connection"),
+            id="winerror-10054",
+        ),
+        pytest.param(
+            lambda: urllib.error.URLError(ConnectionResetError(10054, "connection reset")),
+            id="url-error",
+        ),
+        pytest.param(lambda: TimeoutError("transport timed out"), id="timeout"),
+    ],
+)
+def test_router_retries_transient_transport_errors_with_exponential_backoff(error_factory):
+    attempts = {"count": 0}
+    sleeps: list[float] = []
+    statuses: list[str] = []
+
+    def transient_then_healthy(messages, schemas):
+        attempts["count"] += 1
+        if attempts["count"] <= 2:
+            raise error_factory()
+        return ModelTurnResponse(
+            content="recovered",
+            input_tokens=10,
+            output_tokens=5,
+            cost_usd=0.001,
+        )
+
+    router = ModelRouter(
+        providers={
+            "primary": ProviderConfig(name="primary", model="primary-model", adapter=transient_then_healthy),
+        },
+        role_routes={"default": ["primary"]},
+        max_retries=2,
+        base_delay_sec=0.25,
+        sleep_fn=sleeps.append,
+        free_tier_pacing=False,
+        random_fn=lambda low, high: 0.0,
+        status_callback=statuses.append,
+    )
+
+    provider, response = router.call("default", [{"role": "user", "content": "work"}], [])
+
+    assert provider == "primary"
+    assert response.content == "recovered"
+    assert attempts["count"] == 3
+    assert sleeps == pytest.approx([0.25, 0.50])
+    assert len(statuses) == 2
+    assert all("Transient transport error" in status for status in statuses)
+    assert router.cost_meter.reserved_usd == 0.0
+
+
+def test_router_fails_over_after_transient_transport_retries_are_exhausted():
+    primary_attempts = {"count": 0}
+    fallback_attempts = {"count": 0}
+    sleeps: list[float] = []
+
+    def disconnected_primary(messages, schemas):
+        primary_attempts["count"] += 1
+        raise ConnectionResetError(10054, "connection reset by peer")
+
+    def healthy_fallback(messages, schemas):
+        fallback_attempts["count"] += 1
+        return ModelTurnResponse(content="fallback succeeded", input_tokens=10, output_tokens=5, cost_usd=0.001)
+
+    router = ModelRouter(
+        providers={
+            "primary": ProviderConfig(name="primary", model="primary-model", adapter=disconnected_primary),
+            "fallback": ProviderConfig(name="fallback", model="fallback-model", adapter=healthy_fallback),
+        },
+        role_routes={"default": ["primary", "fallback"]},
+        max_retries=2,
+        base_delay_sec=0.1,
+        sleep_fn=sleeps.append,
+        free_tier_pacing=False,
+        random_fn=lambda low, high: 0.0,
+    )
+
+    provider, response = router.call("default", [{"role": "user", "content": "work"}], [])
+
+    assert provider == "fallback"
+    assert response.content == "fallback succeeded"
+    assert primary_attempts["count"] == 3
+    assert fallback_attempts["count"] == 1
+    assert sleeps == pytest.approx([0.1, 0.2])
+    assert router.cost_meter.reserved_usd == 0.0
+
+
+def test_router_reports_last_transient_error_after_retry_exhaustion():
+    router = ModelRouter(
+        providers={
+            "primary": ProviderConfig(
+                name="primary",
+                model="primary-model",
+                adapter=lambda messages, schemas: (_ for _ in ()).throw(TimeoutError("transport timed out")),
+            ),
+        },
+        role_routes={"default": ["primary"]},
+        max_retries=1,
+        base_delay_sec=0.1,
+        sleep_fn=lambda seconds: None,
+        free_tier_pacing=False,
+        random_fn=lambda low, high: 0.0,
+    )
+
+    with pytest.raises(RuntimeError, match="transport timed out"):
+        router.call("default", [{"role": "user", "content": "work"}], [])
+    assert router.cost_meter.reserved_usd == 0.0
+
+
 def test_router_enforces_hard_budget_cap():
     def cheap_model(messages, schemas):
         return ModelTurnResponse(content="ok", input_tokens=100, output_tokens=100, cost_usd=0.35)
@@ -61,14 +182,96 @@ def test_router_enforces_hard_budget_cap():
         cost_meter=meter,
     )
 
-    # First call: $0.35 (allowed)
+    # First call: $0.35 (allowed).
     router.call("explorer", [{"role": "user", "content": "step 1"}], [])
-    # Second call: $0.70 total (recorded, now >= $0.60 cap)
-    router.call("explorer", [{"role": "user", "content": "step 2"}], [])
+    # Actual overspend is recorded and rejected during reservation commit.
+    with pytest.raises(BudgetExceededError, match="0.7000"):
+        router.call("explorer", [{"role": "user", "content": "step 2"}], [])
+    assert meter.total_cost_usd == pytest.approx(0.70)
+    assert meter.reserved_usd == 0.0
 
-    # Third call must be blocked immediately before hitting any provider
+    # Further calls are blocked before hitting any provider.
     with pytest.raises(BudgetExceededError):
         router.call("explorer", [{"role": "user", "content": "step 3"}], [])
+
+
+def test_default_budget_caps_are_aligned_and_overridable():
+    assert CostMeter().hard_cap_usd == 0.60
+    assert LoopLimits().max_cost_usd == 0.60
+    assert CostMeter(hard_cap_usd=1.25).hard_cap_usd == 1.25
+    assert LoopLimits(max_cost_usd=1.25).max_cost_usd == 1.25
+
+
+def test_runtime_model_callable_preserves_requested_role(tmp_path, monkeypatch):
+    runtime = ForgeRuntime(
+        workspace_root=tmp_path,
+        providers={
+            "mock": ProviderConfig(
+                name="mock",
+                model="mock-1",
+                adapter=lambda messages, schemas: ModelTurnResponse(content="ok"),
+            )
+        },
+        auto_verify=False,
+    )
+    roles = []
+    original_call = runtime.model_router.call
+
+    def recording_call(role, messages, tool_schemas):
+        roles.append(role)
+        return original_call(role, messages, tool_schemas)
+
+    monkeypatch.setattr(runtime.model_router, "call", recording_call)
+    for role in ("explorer", "architect", "implementer", "tester", "reviewer", "security_auditor", "default"):
+        runtime.build_model_callable(role)([], [])
+
+    assert roles == ["explorer", "architect", "implementer", "tester", "reviewer", "security_auditor", "default"]
+
+
+def test_subagent_scheduler_routes_each_agent_role():
+    role_names = ["explorer", "architect", "implementer", "tester", "reviewer", "security_auditor"]
+    specs = {
+        name: SubagentSpec(
+            name=name,
+            description=name,
+            model="provider/model",
+            prompt=f"Act as {name}.",
+        )
+        for name in role_names
+    }
+    seen_roles = []
+
+    def adapter(messages, schemas):
+        return ModelTurnResponse(content="done")
+
+    router = ModelRouter(
+        providers={"provider": ProviderConfig(name="provider", model="model", adapter=adapter)},
+        role_routes={"default": ["provider"]},
+        free_tier_pacing=False,
+    )
+    original_call = router.call
+
+    def recording_call(role, messages, tool_schemas):
+        seen_roles.append(role)
+        return original_call(role, messages, tool_schemas)
+
+    router.call = recording_call
+
+    def unused_factory(model):
+        raise AssertionError("model_factory must not bypass role routing")
+
+    scheduler = SubagentScheduler(
+        specs,
+        unused_factory,
+        lambda spec: ToolRegistry(PermissionEngine(mode=PermissionMode.ASK, auto_load=False)),
+        model_router=router,
+    )
+    results = scheduler.run_concurrent(
+        [SubagentTask(agent_name=name, goal=f"Work as {name}") for name in role_names]
+    )
+
+    assert all(result.status == "completed" for result in results)
+    assert sorted(seen_roles) == sorted(role_names)
 
 
 def test_router_redacts_secrets_before_provider_call():
@@ -401,3 +604,172 @@ def test_daily_429_and_retryable_server_error_paths():
     with pytest.raises(RuntimeError):
         router.call("default", [{"role": "user", "content": "work"}], [])
     assert any("Rate limit" in status for status in statuses)
+
+
+def test_coding_503_retry_uses_stronger_gemini_before_lite():
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    class RetryingAdapter:
+        model = "gemini-3.8-flash"
+
+        def __call__(self, messages, schemas):
+            calls.append(self.model)
+            if len(calls) == 1:
+                raise ProviderError("Temporary 503", status_code=503)
+            return ModelTurnResponse(
+                content=f"handled by {self.model}",
+                input_tokens=10,
+                output_tokens=5,
+                cost_usd=0.001,
+            )
+
+    adapter = RetryingAdapter()
+    router = ModelRouter(
+        providers={
+            "gemini": ProviderConfig(
+                name="gemini",
+                model="gemini-3.8-flash",
+                adapter=adapter,
+            )
+        },
+        role_routes={"default": ["gemini"]},
+        max_retries=1,
+        base_delay_sec=0.25,
+        sleep_fn=sleeps.append,
+        random_fn=lambda low, high: 0.0,
+        free_tier_pacing=False,
+    )
+
+    provider, response = router.call(
+        "default",
+        [{"role": "user", "content": "edit multiple files"}],
+        [],
+    )
+
+    assert provider == "gemini"
+    assert calls == ["gemini-3.8-flash", "gemini-3.6-flash"]
+    assert sleeps == pytest.approx([0.25])
+    assert response.content == "handled by gemini-3.6-flash"
+    assert adapter.model == "gemini-3.6-flash"
+    assert router.cost_meter.reserved_usd == 0.0
+
+
+def test_coding_role_upgrades_lite_model_when_stronger_model_is_available():
+    calls: list[str] = []
+
+    class RecordingAdapter:
+        model = "gemini-3.5-flash-lite"
+
+        def __call__(self, messages, schemas):
+            calls.append(self.model)
+            return ModelTurnResponse(content="done", input_tokens=10, output_tokens=5)
+
+    adapter = RecordingAdapter()
+    router = ModelRouter(
+        providers={
+            "gemini": ProviderConfig(
+                name="gemini",
+                model="gemini-3.5-flash-lite",
+                adapter=adapter,
+            )
+        },
+        role_routes={"implementer": ["gemini"]},
+        free_tier_pacing=False,
+    )
+
+    provider, response = router.call(
+        "implementer",
+        [{"role": "user", "content": "edit multiple files"}],
+        [],
+    )
+
+    assert provider == "gemini"
+    assert response.content == "done"
+    assert calls == ["gemini-3.8-flash"]
+    assert adapter.model == "gemini-3.8-flash"
+
+
+@pytest.mark.parametrize("status_code", [503, 429], ids=["server-unavailable", "rate-limit"])
+def test_coding_lite_fallback_respects_transient_cooldown_and_recovers(status_code):
+    clock = FakeClock()
+    calls: list[str] = []
+    fail_strong_models = True
+
+    class FallbackAdapter:
+        model = "gemini-3.8-flash"
+
+        def __call__(self, messages, schemas):
+            calls.append(self.model)
+            if fail_strong_models and self.model in {
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+            }:
+                raise ProviderError(
+                    f"Transient {status_code}",
+                    status_code=status_code,
+                    retry_after=0.0 if status_code == 429 else None,
+                )
+            return ModelTurnResponse(
+                content=f"handled by {self.model}",
+                input_tokens=10,
+                output_tokens=5,
+                cost_usd=0.001,
+            )
+
+    adapter = FallbackAdapter()
+    router = ModelRouter(
+        providers={
+            "gemini": ProviderConfig(
+                name="gemini",
+                model="gemini-3.8-flash",
+                adapter=adapter,
+            )
+        },
+        role_routes={"default": ["gemini"]},
+        max_retries=2,
+        base_delay_sec=0.0,
+        sleep_fn=lambda seconds: None,
+        random_fn=lambda low, high: 0.0,
+        free_tier_pacing=False,
+        clock=clock,
+    )
+
+    _, first_response = router.call(
+        "default",
+        [{"role": "user", "content": "edit multiple files"}],
+        [],
+    )
+
+    assert first_response.content == "handled by gemini-3.5-flash-lite"
+    assert calls == [
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+    ]
+    assert router._cooldown_remaining("gemini-3.8-flash") >= 30.0
+    assert router._cooldown_remaining("gemini-3.6-flash") >= 30.0
+
+    clock.now += 10.0
+    _, second_response = router.call(
+        "default",
+        [{"role": "user", "content": "continue editing"}],
+        [],
+    )
+
+    assert second_response.content == "handled by gemini-3.5-flash-lite"
+    assert calls[-1] == "gemini-3.5-flash-lite"
+    assert calls.count("gemini-3.8-flash") == 1
+    assert calls.count("gemini-3.6-flash") == 1
+
+    fail_strong_models = False
+    clock.now += 45.0
+    _, recovered_response = router.call(
+        "default",
+        [{"role": "user", "content": "continue editing"}],
+        [],
+    )
+
+    assert recovered_response.content == "handled by gemini-3.8-flash"
+    assert calls[-1] == "gemini-3.8-flash"
+    assert adapter.model == "gemini-3.8-flash"

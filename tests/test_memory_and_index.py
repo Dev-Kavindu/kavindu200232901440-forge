@@ -1,9 +1,15 @@
+import json
 import time
 import threading
 import pytest
 from pathlib import Path
-from forge.memory.code_index import CodeIndex
+from forge.memory.code_index import CodeIndex, SymbolSearchInput
 from forge.memory.forge_md import ForgeMemoryManager
+from forge.policy.permissions import PermissionMode
+from forge.runtime import ForgeRuntime
+from forge.tools.file_tools import EditInput, FileToolSet, MultiEditInput, ReadInput, WriteInput
+from forge.tools.notebook_tools import NotebookEditInput, NotebookToolSet
+from forge.tools.registry import ToolCallRequest
 
 
 def test_forge_md_hierarchy_and_remember(tmp_path: Path):
@@ -98,3 +104,139 @@ def test_code_index_supports_generic_source_languages(tmp_path: Path):
     assert index.index_workspace() == 2
     assert len(index.find_definition("fetchUser")) == 1
     assert len(index.find_definition("loadUser")) == 1
+
+
+def test_code_index_rejects_paths_outside_workspace(tmp_path: Path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside.py"
+    outside.write_text("def outside():\n    pass\n", encoding="utf-8")
+    index = CodeIndex(workspace)
+
+    with pytest.raises(PermissionError, match="outside workspace"):
+        index.update_file("../outside.py")
+
+
+def test_search_initializes_index_once_without_full_rescan(tmp_path: Path, monkeypatch):
+    for number in range(25):
+        (tmp_path / f"module_{number}.py").write_text(
+            f"def helper_{number}():\n    return {number}\n", encoding="utf-8"
+        )
+    index = CodeIndex(tmp_path)
+    original_index_workspace = index.index_workspace
+    calls: list[int] = []
+
+    def counted_index_workspace():
+        calls.append(1)
+        return original_index_workspace()
+
+    monkeypatch.setattr(index, "index_workspace", counted_index_workspace)
+    first = index.search_tool(SymbolSearchInput(query="helper_1"))
+    assert first.ok is True
+    assert first.output["count"] == 1
+    assert calls == [1]
+
+    def unexpected_rescan():
+        raise AssertionError("search_tool must not rescan the workspace")
+
+    monkeypatch.setattr(index, "index_workspace", unexpected_rescan)
+    start = time.perf_counter()
+    for _ in range(500):
+        assert index.search_tool(SymbolSearchInput(query="missing_symbol")).ok is True
+    elapsed_ms = (time.perf_counter() - start) * 1000
+
+    assert calls == [1]
+    assert elapsed_ms < 300.0
+
+
+def test_file_tool_mutations_incrementally_update_index(tmp_path: Path):
+    index = CodeIndex(tmp_path)
+    files = FileToolSet(tmp_path, on_change=index.update_file)
+    assert index.index_workspace() == 0
+
+    written = files.write(WriteInput(path="module.py", content="def old_name():\n    return 1\n"))
+    assert written.ok is True
+    assert [item.name for item in index.find_definition("old_name")] == ["old_name"]
+
+    assert files.read(ReadInput(path="module.py")).ok is True
+    edited = files.edit(EditInput(
+        path="module.py",
+        old_string="old_name",
+        new_string="new_name",
+    ))
+    assert edited.ok is True
+    assert index.find_definition("old_name") == []
+    assert [item.name for item in index.find_definition("new_name")] == ["new_name"]
+
+    assert files.read(ReadInput(path="module.py")).ok is True
+    multi_edited = files.multi_edit(MultiEditInput(
+        path="module.py",
+        edits=[
+            {"old_string": "new_name", "new_string": "final_name"},
+            {"old_string": "return 1", "new_string": "return 2"},
+        ],
+    ))
+    assert multi_edited.ok is True
+    assert index.find_definition("new_name") == []
+    assert [item.name for item in index.find_definition("final_name")] == ["final_name"]
+
+
+def test_notebook_edit_incrementally_updates_semantic_index(tmp_path: Path):
+    notebook_path = tmp_path / "analysis.ipynb"
+    notebook_path.write_text(json.dumps({
+        "cells": [{
+            "cell_type": "code",
+            "source": "old_notebook_token",
+            "execution_count": None,
+            "outputs": [],
+        }]
+    }), encoding="utf-8")
+    index = CodeIndex(tmp_path)
+    files = FileToolSet(tmp_path)
+    notebooks = NotebookToolSet(tmp_path, tracker=files.tracker, on_change=index.update_file)
+    assert index.index_workspace() == 1
+    assert files.read(ReadInput(path="analysis.ipynb")).ok is True
+
+    edited = notebooks.edit(NotebookEditInput(
+        path="analysis.ipynb",
+        operation="replace",
+        cell_index=0,
+        source="new_notebook_token",
+    ))
+    assert edited.ok is True
+    assert index.semantic_search("new_notebook_token")[0][0] == "analysis.ipynb"
+    assert index.semantic_search("old_notebook_token") == []
+
+
+def test_explicit_reindex_prunes_deleted_files(tmp_path: Path):
+    (tmp_path / "removed.py").write_text("def removed_symbol():\n    pass\n", encoding="utf-8")
+    (tmp_path / "kept.py").write_text("def kept_symbol():\n    pass\n", encoding="utf-8")
+    index = CodeIndex(tmp_path)
+    assert index.index_workspace() == 2
+
+    (tmp_path / "removed.py").unlink()
+    assert index.index_workspace() == 1
+    assert index.find_definition("removed_symbol") == []
+    assert [item.name for item in index.find_definition("kept_symbol")] == ["kept_symbol"]
+    assert "removed.py" not in index._file_hashes
+
+
+def test_runtime_write_updates_existing_index_without_rescan(tmp_path: Path):
+    runtime = ForgeRuntime(
+        workspace_root=tmp_path,
+        permission_mode=PermissionMode.ACCEPT_EDITS,
+        dry_run=True,
+    )
+    assert runtime.code_index.index_workspace() == 0
+    result = runtime.registry.execute_parallel([
+        ToolCallRequest(
+            call_id="write-1",
+            tool_name="Write",
+            arguments={"path": "created.py", "content": "def created_symbol():\n    pass\n"},
+        )
+    ])["write-1"]
+
+    assert result.ok is True
+    assert [item.name for item in runtime.code_index.find_definition("created_symbol")] == [
+        "created_symbol"
+    ]

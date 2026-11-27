@@ -12,7 +12,7 @@ import pytest
 from forge.orchestrator.loop import ModelTurnResponse
 from forge.orchestrator.model_router import CostMeter, ProviderConfig
 from forge.policy.hooks import HookEvent, HookRunner
-from forge.policy.permissions import PermissionEngine, PermissionMode, PermissionRuleSet
+from forge.policy.permissions import Decision, PermissionEngine, PermissionMode, PermissionRuleSet
 from forge.policy.redactor import SecretRedactor
 from forge.runtime import ForgeRuntime
 from forge.state.checkpoints import CheckpointManager
@@ -48,6 +48,18 @@ def test_full_runtime_composition_with_mocked_provider(tmp_path: Path):
     result = loop.run("Test runtime")
     assert result.status == "completed"
     assert "offline integration response" in result.final_message
+
+
+def test_runtime_automatically_loads_project_permission_rules(tmp_path: Path):
+    settings = tmp_path / ".forge" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"permissions": {"deny": ["Write(blocked.txt)"]}}), encoding="utf-8")
+    runtime = ForgeRuntime(workspace_root=tmp_path, dry_run=True)
+
+    decision = runtime.permissions.check("Write", "blocked.txt")
+
+    assert decision.decision == Decision.DENY
+    assert decision.matched_rule == "Write(blocked.txt)"
 
 
 def test_workspace_traversal_and_symlink_escape_are_blocked(tmp_path: Path, monkeypatch):
@@ -112,16 +124,29 @@ def test_resume_restores_messages_and_tracked_files(tmp_path: Path):
     messages = [{"role": "user", "content": "Restore this"}]
     manager.save_checkpoint(turn=4, messages=messages, touched_files=["app.py"])
 
+    target.write_text("value = 99\n", encoding="utf-8")
     runtime = ForgeRuntime(
         workspace_root=workspace,
         providers={"mock": _mock_provider()},
         dry_run=False,
     )
+    original_transcript = runtime.transcript
+
     resumed_manager, state = runtime.resume("resume-123")
     assert resumed_manager.session_id == "resume-123"
     assert state.current_turn == 4
     assert state.messages == messages
     assert state.tracked_files == ["app.py"]
+    assert target.read_text(encoding="utf-8") == "value = 1\n"
+    assert runtime.transcript is not original_transcript
+    assert runtime.transcript.session_id == "resume-123"
+    assert runtime.transcript.transcript_path.name == "resume-123.jsonl"
+    assert runtime.telemetry.recorder is runtime.transcript
+
+    result = runtime.run("Continue", resume_session_id="resume-123")
+    assert result.status == "completed"
+    assert runtime.checkpoints.current_turn == 5
+    assert all(message in result.messages for message in messages)
 
 
 def test_ask_approval_callback_is_respected(tmp_path: Path):
@@ -279,6 +304,63 @@ def test_windows_shell_ast_fallback_extracts_chained_commands():
     assert "echo" in executables
     assert "git" in executables
     assert "rm" in executables
+
+
+def test_runtime_checkpoints_mutating_turn_before_next_model_call(tmp_path: Path):
+    turn = {"count": 0}
+    session_id = "normal-runtime"
+
+    def adapter(messages, schemas):
+        turn["count"] += 1
+        if turn["count"] == 1:
+            return ModelTurnResponse(
+                content="Creating a file",
+                tool_calls=[
+                    ToolCallRequest(
+                        call_id="write-1",
+                        tool_name="Write",
+                        arguments={"path": "created.txt", "content": "checkpointed\n"},
+                    )
+                ],
+            )
+
+        checkpoint = tmp_path / ".forge" / "sessions" / session_id / "turns" / "turn_1.json"
+        assert checkpoint.is_file()
+        payload = json.loads(checkpoint.read_text(encoding="utf-8"))
+        assert payload["files"]["created.txt"] is not None
+        assert any(message.get("role") == "tool" for message in payload["messages"])
+        return ModelTurnResponse(content="Done")
+
+    runtime = ForgeRuntime(
+        workspace_root=tmp_path,
+        session_id=session_id,
+        permission_mode=PermissionMode.ACCEPT_EDITS,
+        providers={"mock": ProviderConfig(name="mock", model="offline", adapter=adapter)},
+        dry_run=False,
+    )
+    result = runtime.run("Create and checkpoint a file")
+
+    assert result.status == "completed", result.final_message
+    assert result.touched_files == ["created.txt"]
+    assert runtime.checkpoints.current_turn == 2
+    assert (tmp_path / "created.txt").read_text(encoding="utf-8") == "checkpointed\n"
+
+
+def test_runtime_error_still_saves_checkpoint(tmp_path: Path) -> None:
+    def broken_adapter(messages, schemas):
+        raise RuntimeError("provider unavailable")
+
+    runtime = ForgeRuntime(
+        workspace_root=tmp_path,
+        providers={"mock": ProviderConfig(name="mock", model="offline", adapter=broken_adapter)},
+        dry_run=False,
+    )
+
+    result = runtime.run("Run and persist")
+
+    assert result.status == "runtime_error"
+    assert runtime.checkpoints.session_file.is_file()
+    assert runtime.checkpoints.current_turn == 1
 
 
 def test_runtime_run_saves_checkpoint_and_records_result(tmp_path: Path):

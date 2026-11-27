@@ -70,3 +70,19 @@ def test_todo_store_persists_and_preserves_created_at(tmp_path: Path):
 
     reloaded = SearchAndTodoToolSet(tmp_path)
     assert reloaded.get_todos()[0].status == "completed"
+
+
+def test_search_tools_reject_paths_outside_workspace(tmp_path: Path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside.py"
+    outside.write_text("secret = True\n", encoding="utf-8")
+    tools = SearchAndTodoToolSet(workspace)
+
+    for path in ("../outside.py", str(outside)):
+        glob_result = tools.glob(GlobInput(pattern="*.py", path=path))
+        grep_result = tools.grep(GrepInput(pattern="secret", path=path))
+        assert glob_result.ok is False
+        assert glob_result.error_code == "PATH_OUTSIDE_WORKSPACE"
+        assert grep_result.ok is False
+        assert grep_result.error_code == "PATH_OUTSIDE_WORKSPACE"
