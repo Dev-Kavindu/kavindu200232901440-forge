@@ -68,12 +68,12 @@ from forge.tools.notebook_tools import NotebookEditInput, NotebookExecuteInput, 
 from forge.tools.registry import ToolRegistry
 from forge.tools.web_fetch import WebFetchInput, WebFetchTool
 from forge.tools.search_tools import (
-    DEFAULT_IGNORES,
     GlobInput,
     GrepInput,
     SearchAndTodoToolSet,
     TodoWriteInput,
 )
+from forge.workspace import WorkspaceRegistry, WorkspaceRoot
 
 
 class ForgeRuntime:
@@ -126,8 +126,13 @@ class ForgeRuntime:
         auto_verify: Optional[bool] = None,
         web_allowed_hosts: Optional[list[str]] = None,
         sandbox: Optional[ExecutionSandbox] = None,
+        additional_workspace_roots: Optional[list[Path | str | WorkspaceRoot]] = None,
     ) -> None:
         self.workspace_root = Path(workspace_root or Path.cwd()).resolve()
+        self.workspace_registry = WorkspaceRegistry(
+            self.workspace_root,
+            additional_roots=additional_workspace_roots or (),
+        )
         self.session_id = session_id or uuid.uuid4().hex
         self.dry_run = dry_run
         self.auto_verify = auto_verify
@@ -166,6 +171,7 @@ class ForgeRuntime:
             mode=permission_mode,
             project_rules=project_rules,
             workspace_root=self.workspace_root,
+            exclusion_policy=self.workspace_registry.exclusions,
         )
         self.registry = ToolRegistry(self.permissions, hook_runner=self.hook_runner)
         configured_web_hosts = web_allowed_hosts
@@ -190,15 +196,24 @@ class ForgeRuntime:
         )
         self.sandbox.redactor = self.redactor
         self.hook_runner.sandbox = self.sandbox
-        self.context = ContextEngine(output_store=ToolOutputStore(store_dir=self.workspace_root / ".forge" / "artifacts"))
-        self.memory = ForgeMemoryManager(self.repo_root)
-        self.code_index = CodeIndex(self.workspace_root)
+        self.context = ContextEngine(
+            output_store=ToolOutputStore(
+                store_dir=self.workspace_root / ".forge" / "artifacts",
+                exclusion_policy=self.workspace_registry.exclusions,
+            )
+        )
+        self.memory = ForgeMemoryManager(
+            self.repo_root,
+            exclusion_policy=self.workspace_registry.exclusions,
+        )
+        self.code_index = CodeIndex(self.workspace_root, workspace_registry=self.workspace_registry)
         self.artifact_tools = ArtifactToolSet(self.context.output_store)
 
         self.file_tools = FileToolSet(
             self.workspace_root,
             on_change=self.code_index.update_file,
             artifact_reader=self.artifact_tools.read,
+            workspace_registry=self.workspace_registry,
         )
         self.registry.register(
             "Read",
@@ -216,6 +231,7 @@ class ForgeRuntime:
             tracker=self.file_tools.tracker,
             on_change=self.code_index.update_file,
             sandbox=self.sandbox,
+            workspace_registry=self.workspace_registry,
         )
         self.registry.register("NotebookEdit", "Atomically edit, insert, or delete a notebook cell.", NotebookEditInput, self.notebook_tools.edit, lambda p: p.path)
         self.registry.register("NotebookExecute", "Execute notebook code cells in a subprocess.", NotebookExecuteInput, self.notebook_tools.execute, lambda p: p.path)
@@ -233,7 +249,10 @@ class ForgeRuntime:
         self.web_fetch = WebFetchTool(allowed_hosts=configured_web_hosts)
         self.registry.register("WebFetch", "Fetch an allowlisted web resource as untrusted content.", WebFetchInput, self.web_fetch.fetch, lambda p: p.url)
 
-        self.search_tools = SearchAndTodoToolSet(self.workspace_root)
+        self.search_tools = SearchAndTodoToolSet(
+            self.workspace_root,
+            workspace_registry=self.workspace_registry,
+        )
         self.registry.register("Glob", "Find files using a glob pattern.", GlobInput, self.search_tools.glob, lambda p: p.path or str(self.workspace_root))
         self.registry.register("Grep", "Search file contents.", GrepInput, self.search_tools.grep, lambda p: p.path or str(self.workspace_root))
         self.registry.register("TodoWrite", "Update the live task list.", TodoWriteInput, self.search_tools.todo_write, lambda p: "plan")
@@ -258,7 +277,7 @@ class ForgeRuntime:
             lambda p: p.query,
         )
         self.worktrees = GitWorktreeManager(self.repo_root)
-        self.git = SafeGitIntegration(self.repo_root)
+        self.git = SafeGitIntegration(self.repo_root, workspace_registry=self.workspace_registry)
         self.git_tools = GitToolSet(self.repo_root, self.git)
         self.registry.register("GitBranch", "Create a new local Git branch.", GitBranchInput, self.git_tools.branch, lambda p: p.branch_name)
         self.registry.register("GitCommit", "Commit workspace changes with an optional generated message.", GitCommitInput, self.git_tools.commit, lambda p: p.message or "generated")
@@ -270,13 +289,23 @@ class ForgeRuntime:
             self.git_tools.create_pr,
             lambda p: p.title,
         )
-        self.checkpoints = CheckpointManager(self.repo_root, session_id=self.session_id)
+        self.checkpoints = CheckpointManager(
+            self.repo_root,
+            session_id=self.session_id,
+            workspace_registry=self.workspace_registry,
+        )
         self._bind_session_recording()
         self.verifier = SelfVerificationEngine(self.repo_root, sandbox=self.sandbox)
         if self.auto_verify is None:
             self.auto_verify = bool(self.verifier.commands) and not self.dry_run
-        self.slash_commands = SlashCommandManager(self.repo_root / ".forge" / "commands")
-        self.skills = LazySkillRegistry(self.repo_root / ".forge" / "skills")
+        self.slash_commands = SlashCommandManager(
+            self.repo_root / ".forge" / "commands",
+            exclusion_policy=self.workspace_registry.exclusions,
+        )
+        self.skills = LazySkillRegistry(
+            self.repo_root / ".forge" / "skills",
+            exclusion_policy=self.workspace_registry.exclusions,
+        )
         self.skill_tools = SkillToolSet(self.skills)
         self.registry.register(
             "LoadSkill",
@@ -292,7 +321,10 @@ class ForgeRuntime:
         self.mcp_server_configs = load_mcp_server_configs(self.workspace_root)
         self._configure_mcp_servers()
 
-        self.subagent_specs = load_subagents(self.repo_root / ".forge" / "agents")
+        self.subagent_specs = load_subagents(
+            self.repo_root / ".forge" / "agents",
+            exclusion_policy=self.workspace_registry.exclusions,
+        )
         self.approval_callback = approval_callback
 
         pacing_env = os.getenv("FORGE_FREE_TIER_PACING")
@@ -562,7 +594,7 @@ class ForgeRuntime:
     def _load_workspace_env(self) -> dict[str, str]:
         env_path = self.workspace_root / ".env"
         values: dict[str, str] = {}
-        if not env_path.is_file():
+        if not env_path.is_file() or self.workspace_registry.is_excluded(env_path):
             return values
         try:
             for raw_line in env_path.read_text(encoding="utf-8").splitlines():
@@ -864,7 +896,7 @@ class ForgeRuntime:
 
         # 2. Stack guardrails (package.json / pyproject.toml)
         pkg_path = self.workspace_root / "package.json"
-        if pkg_path.is_file():
+        if pkg_path.is_file() and not self.workspace_registry.is_excluded(pkg_path):
             try:
                 pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
                 deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
@@ -883,26 +915,41 @@ class ForgeRuntime:
                     lines.append("Stack guardrails:\n- " + "\n- ".join(stack_notes))
             except (OSError, json.JSONDecodeError):
                 pass
-        elif (self.workspace_root / "pyproject.toml").is_file():
+        elif (
+            (self.workspace_root / "pyproject.toml").is_file()
+            and not self.workspace_registry.is_excluded(self.workspace_root / "pyproject.toml")
+        ):
             lines.append("Stack: Python project (prefer `uv run pytest` if uv is used).")
 
-        # 3. Compact Repo Map (max 45 files, ignoring build/cache/secret dirs)
+        # 3. Compact approved workspace map (max 45 files, excluding generated/reference trees)
         repo_files: list[str] = []
-        ignore_names = DEFAULT_IGNORES | {".forge"}
         try:
-            for root, dirs, files in os.walk(self.workspace_root):
-                dirs[:] = sorted(d for d in dirs if d not in ignore_names)
-                for fname in sorted(files):
-                    if fname.startswith(".env"):
-                        continue
-                    rel = Path(root, fname).relative_to(self.workspace_root).as_posix()
-                    repo_files.append(rel)
-                    if len(repo_files) >= 45:
-                        break
+            for _, path in self.workspace_registry.iter_files(max_entries=10_000):
+                if path.name.startswith(".env"):
+                    continue
+                repo_files.append(self.workspace_registry.display_path(path))
                 if len(repo_files) >= 45:
                     break
         except OSError:
             pass
+
+        roots_prompt = "\n".join(
+            f"- {root.name}: {root.allowed_purpose} ({'writable' if root.writable else 'read-only'})"
+            for root in self.workspace_registry.roots
+        )
+        lines.append(
+            "Approved workspace roots:\n"
+            + roots_prompt
+            + "\nUse @<root-name>/<relative-path> for non-primary roots."
+        )
+
+        discovered = self.workspace_registry.discover_projects(max_projects=10)
+        if discovered:
+            projects_prompt = "\n".join(
+                f"- {self.workspace_registry.display_path(project.path)} ({project.marker})"
+                for project in discovered
+            )
+            lines.append("Discovered project manifests (not automatically added as roots):\n" + projects_prompt)
 
         if repo_files:
             suffix = "\n... (truncated)" if len(repo_files) >= 45 else ""

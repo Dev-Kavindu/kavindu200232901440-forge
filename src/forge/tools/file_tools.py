@@ -9,6 +9,7 @@ from typing import Any, Callable, Optional
 from pydantic import BaseModel, Field, model_validator
 from forge.context.engine import ReadArtifactInput
 from .base import StaleWriteTracker, ToolResult, atomic_write_text
+from forge.workspace import WorkspaceRegistry
 
 
 IMAGE_MIME_TYPES = {
@@ -64,6 +65,10 @@ class MultiEditInput(BaseModel):
     edits: list[EditOperation] = Field(..., min_length=1, description="Ordered list of exact edits.")
 
 
+class ReadOnlyWorkspaceError(PermissionError):
+    pass
+
+
 class FileToolSet:
     """Core file tools with JSON-Schema inputs and stale-write protection."""
 
@@ -73,8 +78,10 @@ class FileToolSet:
         tracker: Optional[StaleWriteTracker] = None,
         on_change: Optional[Callable[[str], None]] = None,
         artifact_reader: Optional[Callable[[ReadArtifactInput], ToolResult]] = None,
+        workspace_registry: Optional[WorkspaceRegistry] = None,
     ) -> None:
-        self.workspace_root = workspace_root.resolve()
+        self.workspace_registry = workspace_registry or WorkspaceRegistry(workspace_root)
+        self.workspace_root = self.workspace_registry.primary.path
         self.tracker = tracker or StaleWriteTracker()
         self.on_change = on_change
         self.artifact_reader = artifact_reader
@@ -85,7 +92,7 @@ class FileToolSet:
 
     def _notify_change(self, path: Path) -> None:
         if self.on_change is not None:
-            self.on_change(path.relative_to(self.workspace_root).as_posix())
+            self.on_change(self.workspace_registry.display_path(path))
 
     def _invalidate_read_cache(self, path: Path) -> None:
         with self._read_cache_lock:
@@ -98,20 +105,29 @@ class FileToolSet:
     def _resolve_path(self, raw_path: str) -> Path:
         if os.name != "nt" and (PureWindowsPath(raw_path).drive or raw_path.startswith("\\")):
             raise PermissionError(f"Path is outside workspace: {raw_path}")
-        p = Path(raw_path)
-        resolved = p.resolve(strict=False) if p.is_absolute() else (self.workspace_root / p).resolve(strict=False)
-        try:
-            resolved.relative_to(self.workspace_root)
-        except ValueError:
-            raise PermissionError(f"Path is outside workspace: {raw_path}")
-        return resolved
+        return self.workspace_registry.resolve_path(raw_path)
+
+    def _resolve_write_path(self, raw_path: str) -> Path:
+        path = self._resolve_path(raw_path)
+        if not self.workspace_registry.root_for(path).writable:
+            raise ReadOnlyWorkspaceError(f"Workspace root is read-only: {raw_path}")
+        return path
 
     def _outside_workspace_result(self, raw_path: str) -> ToolResult:
         return ToolResult(
             ok=False,
             error_code="PATH_OUTSIDE_WORKSPACE",
             error_message=f"Refused path outside workspace: {raw_path}",
-            next_action="Use a path contained within the workspace root.",
+            next_action="Use a path contained within an approved workspace root.",
+        )
+
+    @staticmethod
+    def _read_only_root_result(raw_path: str) -> ToolResult:
+        return ToolResult(
+            ok=False,
+            error_code="READ_ONLY_WORKSPACE_ROOT",
+            error_message=f"Refused write to a read-only workspace root: {raw_path}",
+            next_action="Make the change in the primary workspace or explicitly configure a writable root.",
         )
 
     def read(self, params: ReadInput) -> ToolResult:
@@ -405,7 +421,9 @@ class FileToolSet:
 
     def write(self, params: WriteInput) -> ToolResult:
         try:
-            path = self._resolve_path(params.path)
+            path = self._resolve_write_path(params.path)
+        except ReadOnlyWorkspaceError:
+            return self._read_only_root_result(params.path)
         except PermissionError:
             return self._outside_workspace_result(params.path)
         if path.exists():
@@ -424,7 +442,9 @@ class FileToolSet:
 
     def edit(self, params: EditInput) -> ToolResult:
         try:
-            path = self._resolve_path(params.path)
+            path = self._resolve_write_path(params.path)
+        except ReadOnlyWorkspaceError:
+            return self._read_only_root_result(params.path)
         except PermissionError:
             return self._outside_workspace_result(params.path)
         stale_err = self.tracker.verify_fresh(path)
@@ -458,7 +478,9 @@ class FileToolSet:
 
     def multi_edit(self, params: MultiEditInput) -> ToolResult:
         try:
-            path = self._resolve_path(params.path)
+            path = self._resolve_write_path(params.path)
+        except ReadOnlyWorkspaceError:
+            return self._read_only_root_result(params.path)
         except PermissionError:
             return self._outside_workspace_result(params.path)
         stale_err = self.tracker.verify_fresh(path)

@@ -23,6 +23,7 @@ from forge.tools.search_tools import (
     SearchAndTodoToolSet,
     TodoWriteInput,
 )
+from forge.workspace import WorkspaceExclusionPolicy
 
 
 class DelegateSubagentInput(BaseModel):
@@ -160,8 +161,14 @@ You are the Security Auditor subagent. Identify vulnerabilities, hardcoded secre
 }
 
 
-def ensure_default_subagents(agents_dir: Path) -> list[Path]:
+def ensure_default_subagents(
+    agents_dir: Path,
+    exclusion_policy: WorkspaceExclusionPolicy | None = None,
+) -> list[Path]:
     """Write the 6 required default subagent Markdown definitions if missing."""
+    exclusions = exclusion_policy or WorkspaceExclusionPolicy((agents_dir,))
+    if exclusions.is_reference_tree(agents_dir):
+        raise PermissionError("Reference-tree paths are excluded from subagent configuration.")
     agents_dir.mkdir(parents=True, exist_ok=True)
     created: list[Path] = []
     for filename, content in DEFAULT_SUBAGENTS.items():
@@ -172,8 +179,14 @@ def ensure_default_subagents(agents_dir: Path) -> list[Path]:
     return created
 
 
-def parse_subagent_markdown(path: Path) -> SubagentSpec:
+def parse_subagent_markdown(
+    path: Path,
+    exclusion_policy: WorkspaceExclusionPolicy | None = None,
+) -> SubagentSpec:
     """Parse a Markdown file with YAML frontmatter into a SubagentSpec."""
+    exclusions = exclusion_policy or WorkspaceExclusionPolicy((path,))
+    if exclusions.is_reference_tree(path):
+        raise PermissionError("Reference-tree paths are excluded from subagent configuration.")
     raw = path.read_text(encoding="utf-8")
     if not raw.startswith("---"):
         raise ValueError(f"Subagent file '{path}' is missing YAML frontmatter.")
@@ -193,13 +206,19 @@ def parse_subagent_markdown(path: Path) -> SubagentSpec:
     )
 
 
-def load_subagents(agents_dir: Path) -> dict[str, SubagentSpec]:
+def load_subagents(
+    agents_dir: Path,
+    exclusion_policy: WorkspaceExclusionPolicy | None = None,
+) -> dict[str, SubagentSpec]:
     """Load all subagent definitions from .forge/agents/*.md."""
     specs: dict[str, SubagentSpec] = {}
-    if not agents_dir.exists():
+    exclusions = exclusion_policy or WorkspaceExclusionPolicy((agents_dir,))
+    if not agents_dir.exists() or exclusions.is_reference_tree(agents_dir):
         return specs
     for md_file in sorted(agents_dir.glob("*.md")):
-        spec = parse_subagent_markdown(md_file)
+        if exclusions.is_reference_tree(md_file):
+            continue
+        spec = parse_subagent_markdown(md_file, exclusion_policy=exclusions)
         specs[spec.name] = spec
     return specs
 

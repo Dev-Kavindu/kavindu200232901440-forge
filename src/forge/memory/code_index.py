@@ -12,6 +12,7 @@ import tree_sitter_python as tspython
 from tree_sitter import Language, Parser
 
 from forge.tools.base import ToolResult
+from forge.workspace import WorkspaceRegistry
 
 PY_LANGUAGE = Language(tspython.language())
 _PY_PARSER = Parser(PY_LANGUAGE)
@@ -69,8 +70,13 @@ def _cosine_similarity(a: Counter, b: Counter) -> float:
 class CodeIndex:
     """Tree-sitter symbol graph + lightweight embedding index with incremental updates (FR-09)."""
 
-    def __init__(self, workspace_root: Path) -> None:
-        self.workspace_root = workspace_root.resolve()
+    def __init__(
+        self,
+        workspace_root: Path,
+        workspace_registry: WorkspaceRegistry | None = None,
+    ) -> None:
+        self.workspace_registry = workspace_registry or WorkspaceRegistry(workspace_root)
+        self.workspace_root = self.workspace_registry.primary.path
         self._file_hashes: dict[str, str] = {}
         self._definitions_by_file: dict[str, list[SymbolLocation]] = {}
         self._references_by_file: dict[str, list[SymbolLocation]] = {}
@@ -80,14 +86,18 @@ class CodeIndex:
         self._def_index: dict[str, list[SymbolLocation]] = {}
         self._ref_index: dict[str, list[SymbolLocation]] = {}
         self._indexed = False
+        self._workspace_generation = self.workspace_registry.generation
         self._lock = threading.RLock()
 
     def _is_ignored(self, path: Path) -> bool:
-        try:
-            parts = path.relative_to(self.workspace_root).parts
-        except ValueError:
-            parts = path.parts
-        return any(p in DEFAULT_IGNORES for p in parts)
+        if (
+            path.is_symlink()
+            or self.workspace_registry.is_excluded(path)
+        ):
+            return True
+        root = self.workspace_registry.root_for(path)
+        relative = path.resolve(strict=False).relative_to(root.path)
+        return any(part.casefold() in DEFAULT_IGNORES for part in relative.parts)
 
     def _remove_file_entries(self, rel_path: str) -> None:
         for loc in self._definitions_by_file.pop(rel_path, []):
@@ -112,11 +122,22 @@ class CodeIndex:
     def update_file(self, rel_path: str) -> bool:
         """Incrementally index or re-index a single file if its content hash changed."""
         with self._lock:
-            abs_path = (self.workspace_root / rel_path.replace("\\", "/")).resolve()
             try:
-                norm_rel = abs_path.relative_to(self.workspace_root).as_posix()
-            except ValueError:
-                raise PermissionError(f"Index path is outside workspace: {rel_path}")
+                abs_path = self.workspace_registry.resolve_path(rel_path)
+                norm_rel = self.workspace_registry.display_path(abs_path)
+            except PermissionError:
+                raise PermissionError(f"Index path is outside workspace or excluded: {rel_path}") from None
+            try:
+                self.workspace_registry.root_for(abs_path)
+            except PermissionError:
+                raise PermissionError(f"Index path is outside workspace or excluded: {rel_path}") from None
+            if self.workspace_registry.exclusions.is_reference_tree(abs_path):
+                self._remove_file_entries(norm_rel)
+                raise PermissionError(f"Index path is excluded from workspace scans: {rel_path}")
+            if self._is_ignored(abs_path):
+                existed = norm_rel in self._file_hashes
+                self._remove_file_entries(norm_rel)
+                return existed
 
             if not abs_path.is_file():
                 existed = norm_rel in self._file_hashes
@@ -229,27 +250,26 @@ class CodeIndex:
         """Explicitly refresh the index and prune source files that were deleted."""
         with self._lock:
             updated = 0
-            patterns = ["*.py", "*.ipynb", *[f"*{suffix}" for suffix in sorted(GENERIC_LANGUAGE_SUFFIXES)]]
             seen: set[str] = set()
-            for pattern in patterns:
-                for source_file in sorted(self.workspace_root.rglob(pattern)):
-                    if self._is_ignored(source_file):
-                        continue
-                    rel = source_file.relative_to(self.workspace_root).as_posix()
-                    if rel in seen:
-                        continue
-                    seen.add(rel)
-                    if self.update_file(rel):
-                        updated += 1
+            for _, source_file in self.workspace_registry.iter_files():
+                if source_file.suffix.lower() not in INDEXABLE_SUFFIXES:
+                    continue
+                rel = self.workspace_registry.display_path(source_file)
+                if rel in seen:
+                    continue
+                seen.add(rel)
+                if self.update_file(str(source_file)):
+                    updated += 1
             for deleted in set(self._file_hashes).difference(seen):
                 self._remove_file_entries(deleted)
                 updated += 1
             self._indexed = True
+            self._workspace_generation = self.workspace_registry.generation
             return updated
 
     def _ensure_indexed(self) -> None:
         with self._lock:
-            if not self._indexed:
+            if not self._indexed or self._workspace_generation != self.workspace_registry.generation:
                 self.index_workspace()
 
     def find_definition(self, symbol: str) -> list[SymbolLocation]:

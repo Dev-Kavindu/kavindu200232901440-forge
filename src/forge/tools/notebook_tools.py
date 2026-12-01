@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from forge.sandbox.container import EgressDenied, ExecutionSandbox, SandboxConfig
 from forge.sandbox.e2b import E2BBackendError
+from forge.workspace import RootKind, WorkspaceRegistry
 
 from .base import StaleWriteTracker, ToolResult, atomic_write_text
 
@@ -86,8 +87,10 @@ class NotebookToolSet:
         tracker: Optional[StaleWriteTracker] = None,
         on_change: Optional[Callable[[str], None]] = None,
         sandbox: Optional[ExecutionSandbox] = None,
+        workspace_registry: Optional[WorkspaceRegistry] = None,
     ) -> None:
-        self.workspace_root = workspace_root.resolve()
+        self.workspace_registry = workspace_registry or WorkspaceRegistry(workspace_root)
+        self.workspace_root = self.workspace_registry.primary.path
         self.tracker = tracker or StaleWriteTracker()
         self.on_change = on_change
         self.sandbox = sandbox or ExecutionSandbox(SandboxConfig(self.workspace_root))
@@ -95,12 +98,9 @@ class NotebookToolSet:
     def _resolve_path(self, raw_path: str) -> Path:
         if os.name != "nt" and (PureWindowsPath(raw_path).drive or raw_path.startswith("\\")):
             raise PermissionError(f"Path is outside workspace: {raw_path}")
-        path = Path(raw_path)
-        resolved = path.resolve(strict=False) if path.is_absolute() else (self.workspace_root / path).resolve(strict=False)
-        try:
-            resolved.relative_to(self.workspace_root)
-        except ValueError as err:
-            raise PermissionError(f"Path is outside workspace: {raw_path}") from err
+        resolved = self.workspace_registry.resolve_path(raw_path)
+        if self.workspace_registry.root_for(resolved).kind != RootKind.PRIMARY:
+            raise PermissionError(f"Notebook path is outside the primary workspace: {raw_path}")
         return resolved
 
     @staticmethod
@@ -111,7 +111,7 @@ class NotebookToolSet:
         return self._error(
             "PATH_OUTSIDE_WORKSPACE",
             f"Refused path outside workspace: {raw_path}",
-            "Use a notebook contained within the workspace root.",
+            "Use a notebook contained within the primary workspace root.",
         )
 
     def _validate_notebook_path(self, path: Path, raw_path: str) -> Optional[ToolResult]:

@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from forge.runtime import ForgeRuntime
 from forge.tools.file_tools import FileToolSet, ReadInput
 from forge.tools.notebook_tools import NotebookEditInput, NotebookExecuteInput, NotebookToolSet
@@ -51,6 +53,16 @@ def test_notebook_edit_replace_insert_delete_with_shared_tracker(tmp_path: Path)
     assert notebook["cells"][0]["outputs"] == []
     assert notebook["cells"][0]["execution_count"] is None
     assert notebook["metadata"]["kernelspec"]["name"] == "python3"
+
+
+def test_notebook_tool_rejects_reference_tree_path(tmp_path: Path):
+    reference = tmp_path / "claude code" / "src new"
+    reference.mkdir(parents=True)
+    _write_notebook(reference / "reference.ipynb", [])
+    tools = NotebookToolSet(tmp_path)
+
+    with pytest.raises(PermissionError, match="outside approved"):
+        tools._resolve_path("claude code/src new/reference.ipynb")
 
 
 def test_notebook_edit_requires_read_and_detects_stale_write(tmp_path: Path):

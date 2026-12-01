@@ -1,6 +1,6 @@
 from pathlib import Path
 import pytest
-from forge.state.checkpoints import CheckpointManager
+from forge.state.checkpoints import CheckpointManager, snapshot_workspace
 
 
 def test_checkpoint_and_rewind_restores_files_and_conversation(tmp_path: Path):
@@ -79,3 +79,26 @@ def test_checkpoint_rejects_path_outside_workspace(tmp_path: Path):
             messages=[{"role": "user", "content": "unsafe"}],
             touched_files=["../outside.py"],
         )
+
+
+def test_checkpoint_snapshot_and_tracking_exclude_reference_tree(tmp_path: Path):
+    workspace = tmp_path / "repo"
+    reference = workspace / "claude code" / "src new"
+    reference.mkdir(parents=True)
+    (workspace / "allowed.py").write_text("safe = True\n", encoding="utf-8")
+    (reference / "reference.py").write_text("reference = True\n", encoding="utf-8")
+    alias = workspace / "reference-alias"
+    try:
+        alias.symlink_to(reference, target_is_directory=True)
+    except OSError:
+        alias = None
+
+    snapshot = snapshot_workspace(workspace)
+    assert snapshot is not None
+    assert "allowed.py" in snapshot
+    assert not any("src new" in path.casefold() for path in snapshot)
+    assert "reference-alias" not in snapshot
+
+    manager = CheckpointManager(workspace, session_id="reference-exclusion")
+    with pytest.raises(PermissionError, match="outside workspace"):
+        manager.save_checkpoint(1, [], ["claude code/src new/reference.py"])

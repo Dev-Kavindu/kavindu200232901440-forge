@@ -7,6 +7,7 @@ import yaml
 from pydantic import AliasChoices, BaseModel, Field
 
 from forge.tools.base import ToolResult
+from forge.workspace import WorkspaceExclusionPolicy
 
 
 @dataclass
@@ -20,13 +21,24 @@ class SkillMetadata:
 class SlashCommandManager:
     """Loads custom slash commands from .forge/commands/*.md and expands $ARGUMENTS (FR-16)."""
 
-    def __init__(self, commands_dir: Path) -> None:
+    def __init__(
+        self,
+        commands_dir: Path,
+        exclusion_policy: WorkspaceExclusionPolicy | None = None,
+    ) -> None:
         self.commands_dir = commands_dir.resolve()
+        self.exclusion_policy = exclusion_policy or WorkspaceExclusionPolicy((self.commands_dir,))
 
     def list_commands(self) -> list[str]:
-        if not self.commands_dir.is_dir():
+        if (
+            not self.commands_dir.is_dir()
+            or self.exclusion_policy.is_reference_tree(self.commands_dir)
+        ):
             return []
-        return sorted(p.stem for p in self.commands_dir.glob("*.md"))
+        return sorted(
+            p.stem for p in self.commands_dir.glob("*.md")
+            if not self.exclusion_policy.is_reference_tree(p)
+        )
 
     def expand(self, user_input: str) -> Optional[str]:
         """
@@ -42,7 +54,7 @@ class SlashCommandManager:
         arguments = parts[1].strip() if len(parts) > 1 else ""
 
         cmd_file = self.commands_dir / f"{cmd_name}.md"
-        if not cmd_file.is_file():
+        if not cmd_file.is_file() or self.exclusion_policy.is_reference_tree(cmd_file):
             return None
 
         template = cmd_file.read_text(encoding="utf-8")
@@ -84,8 +96,13 @@ class SkillToolSet:
 class LazySkillRegistry:
     """Indexes skill metadata upfront and lazily loads full skill bodies on demand (FR-16)."""
 
-    def __init__(self, skills_dir: Path) -> None:
+    def __init__(
+        self,
+        skills_dir: Path,
+        exclusion_policy: WorkspaceExclusionPolicy | None = None,
+    ) -> None:
         self.skills_dir = skills_dir.resolve()
+        self.exclusion_policy = exclusion_policy or WorkspaceExclusionPolicy((self.skills_dir,))
         self._index: dict[str, SkillMetadata] = {}
         self._loaded_bodies: dict[str, str] = {}
         self._lock = threading.Lock()
@@ -93,12 +110,17 @@ class LazySkillRegistry:
 
     def refresh(self) -> None:
         self._index.clear()
-        if not self.skills_dir.is_dir():
+        if (
+            not self.skills_dir.is_dir()
+            or self.exclusion_policy.is_reference_tree(self.skills_dir)
+        ):
             return
 
         candidates = sorted(self.skills_dir.glob("*.md"))
         candidates.extend(sorted(self.skills_dir.glob("*/SKILL.md")))
         for md_file in dict.fromkeys(candidates):
+            if self.exclusion_policy.is_reference_tree(md_file) or not md_file.is_file():
+                continue
             raw = md_file.read_text(encoding="utf-8")
             if not raw.startswith("---"):
                 continue
@@ -143,6 +165,9 @@ class LazySkillRegistry:
             meta = self._index.get(skill_name)
             if meta is None:
                 raise KeyError(f"Unknown skill: '{skill_name}'")
+            if self.exclusion_policy.is_reference_tree(meta.path):
+                self._index.pop(skill_name, None)
+                raise KeyError(f"Skill is excluded from workspace context: '{skill_name}'")
 
             raw = meta.path.read_text(encoding="utf-8")
             parts = raw.split("---", 2)

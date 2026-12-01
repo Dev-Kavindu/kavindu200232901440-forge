@@ -3,14 +3,21 @@ import threading
 import os
 from pathlib import Path
 from typing import Literal, Optional
+from forge.workspace import WorkspaceExclusionPolicy
 
 
 class ForgeMemoryManager:
     """Loads hierarchical FORGE.md files (global -> repo -> subdir) and handles /remember (FR-09)."""
 
-    def __init__(self, repo_root: Path, global_dir: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        repo_root: Path,
+        global_dir: Optional[Path] = None,
+        exclusion_policy: WorkspaceExclusionPolicy | None = None,
+    ) -> None:
         self.repo_root = repo_root.resolve()
         self.global_dir = (global_dir or (Path.home() / ".forge")).resolve()
+        self.exclusion_policy = exclusion_policy or WorkspaceExclusionPolicy((self.repo_root,))
         self._locks: dict[Path, threading.Lock] = {}
         self._locks_guard = threading.Lock()
 
@@ -39,7 +46,7 @@ class ForgeMemoryManager:
 
         # 1. Global FORGE.md
         global_file = self.global_dir / "FORGE.md"
-        if global_file.is_file():
+        if global_file.is_file() and not self.exclusion_policy.is_reference_tree(global_file):
             sections.append(f"<!-- global: {global_file} -->\n{global_file.read_text(encoding='utf-8').strip()}")
 
         # 2. Repo root to target_dir hierarchy
@@ -57,7 +64,7 @@ class ForgeMemoryManager:
 
         for folder in candidates:
             md_file = folder / "FORGE.md"
-            if md_file.is_file():
+            if md_file.is_file() and not self.exclusion_policy.is_reference_tree(md_file):
                 rel = str(md_file.relative_to(self.repo_root)).replace("\\", "/")
                 sections.append(f"<!-- repo: {rel} -->\n{md_file.read_text(encoding='utf-8').strip()}")
 
@@ -85,6 +92,8 @@ class ForgeMemoryManager:
         else:
             target = self.repo_root / "FORGE.md"
 
+        if self.exclusion_policy.is_reference_tree(target):
+            raise ValueError("Reference-tree paths are excluded from FORGE memory.")
         lock = self._lock_for(target)
         with lock:
             target.parent.mkdir(parents=True, exist_ok=True)

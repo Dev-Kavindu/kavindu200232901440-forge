@@ -6,6 +6,7 @@ from forge.tools.search_tools import (
     TodoItem,
     TodoWriteInput,
 )
+from forge.workspace import WorkspaceRegistry
 
 
 def test_glob_finds_nested_files_and_ignores_venv(tmp_path: Path):
@@ -86,3 +87,49 @@ def test_search_tools_reject_paths_outside_workspace(tmp_path: Path):
         assert glob_result.error_code == "PATH_OUTSIDE_WORKSPACE"
         assert grep_result.ok is False
         assert grep_result.error_code == "PATH_OUTSIDE_WORKSPACE"
+
+
+def test_glob_and_grep_exclude_reference_tree_and_symlink_alias(tmp_path: Path):
+    workspace = tmp_path / "workspace"
+    reference = workspace / "claude code" / "src new"
+    reference.mkdir(parents=True)
+    (workspace / "allowed.py").write_text("allowed_marker = True\n", encoding="utf-8")
+    (reference / "reference.py").write_text("reference_marker = True\n", encoding="utf-8")
+    alias = workspace / "reference-alias"
+    try:
+        alias.symlink_to(reference, target_is_directory=True)
+    except OSError:
+        alias = None
+
+    tools = SearchAndTodoToolSet(workspace)
+    glob_result = tools.glob(GlobInput(pattern="**/*.py"))
+    grep_result = tools.grep(GrepInput(pattern="reference_marker|allowed_marker"))
+
+    assert glob_result.ok is True
+    assert glob_result.output["files"] == ["allowed.py"]
+    assert grep_result.ok is True
+    assert grep_result.output["count"] == 1
+    assert "allowed_marker" in grep_result.output["matches"][0]
+    if alias is not None:
+        alias_result = tools.glob(GlobInput(pattern="*.py", path="reference-alias"))
+        assert alias_result.ok is False
+        assert alias_result.error_code == "PATH_OUTSIDE_WORKSPACE"
+
+
+def test_search_can_read_explicit_additional_root(tmp_path: Path):
+    workspace = tmp_path / "workspace"
+    shared = tmp_path / "shared"
+    workspace.mkdir()
+    shared.mkdir()
+    (shared / "shared.py").write_text("shared_marker = True\n", encoding="utf-8")
+    registry = WorkspaceRegistry(workspace, additional_roots=[shared])
+    tools = SearchAndTodoToolSet(workspace, workspace_registry=registry)
+
+    result = tools.glob(GlobInput(pattern="*.py"))
+    grep_result = tools.grep(GrepInput(pattern="shared_marker"))
+
+    assert result.ok is True
+    assert result.output["files"] == ["@additional-1/shared.py"]
+    assert grep_result.ok is True
+    assert grep_result.output["count"] == 1
+    assert "shared_marker" in grep_result.output["matches"][0]

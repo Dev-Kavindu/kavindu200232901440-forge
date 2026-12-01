@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 from forge.policy.permissions import is_package_manager_command
 from forge.policy.shell_ast import ParsedCommand, detect_shell, extract_shell_commands
+from forge.workspace import WorkspaceExclusionPolicy
 
 
 class EgressDenied(PermissionError):
@@ -438,6 +439,11 @@ class ExecutionSandbox:
                     f"Execution directory is outside workspace: {resolved}",
                     "PATH_OUTSIDE_WORKSPACE",
                 ) from err
+        if WorkspaceExclusionPolicy((self.config.workspace_root,)).is_reference_tree(resolved):
+            raise EgressDenied(
+                "Reference-tree paths are excluded from FORGE execution.",
+                "REFERENCE_TREE_EXCLUDED",
+            )
         return resolved
 
     def validate_command(
@@ -454,14 +460,27 @@ class ExecutionSandbox:
 
     def _validate_workspace_targets(self, command: str, cwd: Path) -> None:
         """Reject statically visible filesystem escapes in the local fallback."""
+        exclusions = WorkspaceExclusionPolicy((self.config.workspace_root,))
         for parsed in extract_shell_commands(command, detect_shell()):
             targets = list(parsed.redirect_targets)
+            targets.extend(parsed.args)
             executable = parsed.executable.replace("\\", "/").rsplit("/", 1)[-1].lower()
             if executable == "cd" and parsed.args:
                 targets.append(parsed.args[0])
             for target in targets:
                 cleaned = target.strip().strip("'\"")
                 if not cleaned or cleaned.isdigit() or cleaned.startswith("&"):
+                    continue
+                if cleaned.startswith("-"):
+                    continue
+                candidate = Path(cleaned)
+                if (
+                    target not in parsed.redirect_targets
+                    and not candidate.is_absolute()
+                    and "/" not in cleaned
+                    and "\\" not in cleaned
+                    and not (cwd / candidate).exists()
+                ):
                     continue
                 if any(char in cleaned for char in ("$", "`", "*", "?")):
                     raise EgressDenied(
@@ -473,9 +492,13 @@ class ExecutionSandbox:
                         f"Filesystem target is outside workspace: {cleaned}",
                         "PATH_OUTSIDE_WORKSPACE",
                     )
-                candidate = Path(cleaned)
                 if not candidate.is_absolute():
                     candidate = cwd / candidate
+                if exclusions.is_reference_tree(candidate):
+                    raise EgressDenied(
+                        "Reference-tree paths are excluded from FORGE execution.",
+                        "REFERENCE_TREE_EXCLUDED",
+                    )
                 try:
                     candidate.resolve(strict=False).relative_to(self.config.workspace_root)
                 except ValueError as err:
@@ -521,6 +544,14 @@ class ExecutionSandbox:
             "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
             "--mount", f"type=bind,source={self.config.workspace_root},target=/workspace",
         ])
+        exclusions = WorkspaceExclusionPolicy((self.config.workspace_root,))
+        for reference_path in exclusions.reference_paths_within(self.config.workspace_root):
+            if reference_path.is_dir():
+                relative = reference_path.relative_to(self.config.workspace_root).as_posix()
+                args.extend([
+                    "--tmpfs",
+                    f"/workspace/{relative}:ro,noexec,nosuid,size=64m",
+                ])
         relative_cwd = cwd.relative_to(self.config.workspace_root).as_posix()
         args.extend(["--workdir", "/workspace" if relative_cwd == "." else f"/workspace/{relative_cwd}"])
         if self.config.rootless and runtime == "podman":

@@ -386,6 +386,18 @@ def test_rootless_container_command_is_hardened_and_workspace_mounted(tmp_path: 
     assert command[command.index("--workdir") + 1] == "/workspace/nested"
 
 
+def test_container_mount_masks_reference_tree_with_read_only_tmpfs(tmp_path: Path):
+    reference = tmp_path / "claude code" / "src new"
+    reference.mkdir(parents=True)
+    (reference / "reference.py").write_text("reference = True\n", encoding="utf-8")
+    sandbox = ExecutionSandbox(SandboxConfig(tmp_path, backend="docker"))
+
+    command = sandbox._container_command("python -c pass", shell=True, cwd=tmp_path)
+
+    assert f"/workspace/claude code/src new:ro,noexec,nosuid,size=64m" in command
+    assert not any(f"source={reference.resolve()}" in argument for argument in command)
+
+
 def test_container_execution_uses_secure_flags_without_live_docker(tmp_path: Path, monkeypatch):
     sandbox = ExecutionSandbox(SandboxConfig(tmp_path, backend="docker"))
     run = Mock(return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="ok", stderr=""))

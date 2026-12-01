@@ -6,6 +6,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
 from .shell_ast import ParsedCommand, detect_shell, extract_shell_commands
+from forge.workspace import WorkspaceExclusionPolicy
 
 READ_ONLY_TOOLS = {"Read", "ReadArtifact", "LoadSkill", "Glob", "Grep", "WebFetch", "SymbolSearch"}
 EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
@@ -166,6 +167,7 @@ class PermissionEngine:
         user_home: Optional[Path | str] = None,
         auto_load: bool = True,
         container_verified: bool = False,
+        exclusion_policy: Optional[WorkspaceExclusionPolicy] = None,
     ) -> None:
         if mode == PermissionMode.BYPASS and not (container_verified or is_inside_container()):
             raise PermissionError(
@@ -173,6 +175,7 @@ class PermissionEngine:
             )
         self.mode = mode
         self.workspace_root = Path(workspace_root or Path.cwd()).resolve()
+        self.exclusion_policy = exclusion_policy or WorkspaceExclusionPolicy((self.workspace_root,))
         loaded = load_permission_rule_scopes(workspace_root, user_home) if auto_load else (None, None, None)
         self.scopes = [
             scope for scope in (
@@ -190,6 +193,11 @@ class PermissionEngine:
         return combined
 
     def _evaluate_single(self, tool_name: str, target: str) -> PolicyDecision:
+        if self._is_excluded_reference_target(target):
+            return PolicyDecision(
+                decision=Decision.DENY,
+                reason="Reference-tree paths are excluded from FORGE operations.",
+            )
         # 1. DENY always wins across all scopes
         for rule in self._all_rules("deny"):
             if _match_pattern(rule, tool_name, target):
@@ -247,6 +255,16 @@ class PermissionEngine:
             decision=Decision.ASK,
             reason=f"Default policy for '{tool_name}' in '{self.mode.value}' mode requires approval.",
         )
+
+    def _is_excluded_reference_target(self, target: str) -> bool:
+        normalized = target.replace("\\", "/")
+        if "claude code/src new" in normalized.casefold():
+            return True
+        path = Path(target.strip().strip("'\""))
+        candidates = [path] if path.is_absolute() else [
+            parent / path for parent in (self.workspace_root, *self.workspace_root.parents)
+        ]
+        return any(self.exclusion_policy.is_reference_tree(candidate) for candidate in candidates)
 
     def _evaluate_redirect_target(self, target: str) -> PolicyDecision:
         """Apply scoped file policy and workspace containment to a redirect path."""
@@ -319,6 +337,14 @@ class PermissionEngine:
 
         for cmd in parsed_commands:
             normalized = " ".join([cmd.executable, *cmd.args]).strip()
+            if any(
+                self._is_excluded_reference_target(argument)
+                for argument in [cmd.executable, *cmd.args, *cmd.redirect_targets]
+            ):
+                return PolicyDecision(
+                    decision=Decision.DENY,
+                    reason="Reference-tree paths are excluded from FORGE operations.",
+                )
             res = self._evaluate_single("Bash", normalized)
             if (
                 res.decision == Decision.ASK

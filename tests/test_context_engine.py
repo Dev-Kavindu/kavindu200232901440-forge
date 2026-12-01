@@ -17,6 +17,7 @@ from forge.orchestrator.plan_mode import ExecutionPlan, PlanStep
 from forge.policy.permissions import PermissionMode
 from forge.runtime import ForgeRuntime
 from forge.tools.registry import ToolCallRequest
+from forge.workspace import WorkspaceExclusionPolicy
 
 
 def test_tool_output_truncation_and_full_retrieval(tmp_path: Path):
@@ -30,6 +31,20 @@ def test_tool_output_truncation_and_full_retrieval(tmp_path: Path):
 
     # Full copy must be retrievable
     assert store.retrieve(artifact_id) == big_output
+
+
+def test_artifact_store_refuses_reference_tree_path(tmp_path: Path):
+    workspace = tmp_path / "workspace"
+    reference = workspace / "claude code" / "src new"
+    reference.mkdir(parents=True)
+    store = ToolOutputStore(
+        store_dir=reference / "artifacts",
+        exclusion_policy=WorkspaceExclusionPolicy((workspace,)),
+    )
+
+    with pytest.raises(PermissionError, match="excluded reference tree"):
+        store.process_output("artifact" * 1000)
+    assert not (reference / "artifacts").exists()
 
 
 def test_auto_compaction_triggers_at_threshold_and_preserves_state():

@@ -255,6 +255,23 @@ Every tool has a typed input schema and structured result/error behavior. Existi
 
 ---
 
+## Workspace Roots and Reference Isolation
+
+`ForgeRuntime` accepts explicitly configured additional workspace roots:
+
+```python
+runtime = ForgeRuntime(
+    workspace_root=Path("D:/projects/app"),
+    additional_workspace_roots=[Path("D:/projects/shared-library")],
+)
+```
+
+Additional path roots are read-only by default and are searched/indexed alongside the primary root. Use the `@<root-name>/<relative-path>` form (for example, `@additional-1/src/api.py`) with `Read`, `Glob`, and `Grep`. Project-manifest discovery is informational; it does not automatically grant access to discovered directories. Overlapping or duplicate roots are rejected.
+
+The canonical `claude code/src new` reference tree and symlink aliases resolving into it are excluded from project discovery, prompt file maps, search, indexing, skill/memory/subagent loading, checkpoints, artifact storage, E2B synchronization, and Git commit candidates. Explicit Git staging from an excluded path is refused. Selecting a worktree as the primary root remains supported, while nested generated/worktree directories stay excluded.
+
+---
+
 ## 6. TUI, Plan Mode, Commands, and Skills
 
 ### 6.1 TUI commands

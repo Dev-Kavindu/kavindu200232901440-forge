@@ -224,6 +224,9 @@ def test_e2b_execution_syncs_bounded_workspace_and_tears_down(tmp_path, monkeypa
     (tmp_path / ".venv").mkdir()
     (tmp_path / ".venv" / "ignored.py").write_text("ignored", encoding="utf-8")
     (tmp_path / "private.pem").write_text("private", encoding="utf-8")
+    reference = tmp_path / "claude code" / "src new"
+    reference.mkdir(parents=True)
+    (reference / "reference.py").write_text("not for upload", encoding="utf-8")
     client, create = _fake_client(monkeypatch)
     client.files.data["/workspace/deleted.txt"] = b"delete me\n"
     sandbox = _sandbox(tmp_path, e2b_template="test-template", e2b_timeout_sec=90)
@@ -242,6 +245,7 @@ def test_e2b_execution_syncs_bounded_workspace_and_tears_down(tmp_path, monkeypa
     assert "/workspace/.env" not in client.files.writes
     assert "/workspace/.venv/ignored.py" not in client.files.writes
     assert "/workspace/private.pem" not in client.files.writes
+    assert "/workspace/claude code/src new/reference.py" not in client.files.writes
     create.assert_called_once()
     assert create.call_args.kwargs["api_key"] == "test-e2b-key-123456"
     assert create.call_args.kwargs["template"] == "test-template"

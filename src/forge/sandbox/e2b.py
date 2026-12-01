@@ -8,11 +8,13 @@ import tempfile
 import threading
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional
+from forge.workspace import WorkspaceExclusionPolicy
 
 
 _IGNORED_PARTS = {
     ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__",
-    ".pytest_cache", ".mypy_cache", ".ruff_cache", ".forge", "dist", "build",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", ".forge", ".cache", ".next",
+    "dist", "build", "worktrees",
 }
 _SECRET_SUFFIXES = {".pem", ".key", ".p12", ".pfx"}
 _MAX_FILES = 2_000
@@ -191,7 +193,14 @@ class E2BBackend:
         path = PurePosixPath(relative_path)
         if path.is_absolute() or ".." in path.parts:
             return False
-        if any(part in _IGNORED_PARTS for part in path.parts):
+        lowered_parts = tuple(part.casefold() for part in path.parts)
+        if any(part in _IGNORED_PARTS for part in lowered_parts):
+            return False
+        reference_parts = ("claude code", "src new")
+        if any(
+            lowered_parts[index:index + len(reference_parts)] == reference_parts
+            for index in range(len(lowered_parts) - len(reference_parts) + 1)
+        ):
             return False
         name = path.name.lower()
         return not (
@@ -206,13 +215,19 @@ class E2BBackend:
 
     def _local_files(self) -> dict[str, bytes]:
         root = self.sandbox.config.workspace_root
+        exclusions = WorkspaceExclusionPolicy((root,))
         files: dict[str, bytes] = {}
         total = 0
-        for directory, dirs, names in os.walk(root):
-            dirs[:] = sorted(name for name in dirs if name not in _IGNORED_PARTS)
+        for directory, dirs, names in os.walk(root, topdown=True, followlinks=False):
+            current = Path(directory)
+            dirs[:] = sorted(
+                name for name in dirs
+                if not (current / name).is_symlink()
+                and not exclusions.is_excluded(current / name, root=root)
+            )
             for name in sorted(names):
-                path = Path(directory, name)
-                if path.is_symlink():
+                path = current / name
+                if path.is_symlink() or exclusions.is_excluded(path, root=root):
                     continue
                 relative = path.relative_to(root).as_posix()
                 if not self._eligible(relative):
@@ -308,6 +323,7 @@ class E2BBackend:
 
     def _sync_from_remote(self, client: Any) -> None:
         root = self.sandbox.config.workspace_root
+        exclusions = WorkspaceExclusionPolicy((root,))
         entries = client.files.list(_REMOTE_WORKSPACE, depth=None)
         remote_paths: set[str] = set()
         remote_files: dict[str, bytes] = {}
@@ -335,7 +351,11 @@ class E2BBackend:
 
         for relative, content in remote_files.items():
             local = root / relative
-            if not self._eligible(relative):
+            if (
+                not self._eligible(relative)
+                or exclusions.is_reference_tree(local)
+                or exclusions.is_excluded(local, root=root)
+            ):
                 continue
             try:
                 local.resolve(strict=False).relative_to(root)

@@ -5,6 +5,7 @@ from typing import Optional
 from forge.cli.headless import ForgeExitCode, build_cli_parser, infer_provider_from_model, run_headless
 from forge.runtime import ForgeRuntime
 from forge.config_store import GlobalConfigStore
+from forge.workspace import WorkspaceExclusionPolicy
 
 
 class _RuntimeRunAdapter:
@@ -32,7 +33,8 @@ def _is_valid_api_key(value: str | None) -> bool:
 def _workspace_api_keys(workspace_root: Path) -> dict[str, str]:
     values: dict[str, str] = {}
     env_path = workspace_root / ".env"
-    if not env_path.is_file():
+    exclusions = WorkspaceExclusionPolicy((workspace_root,))
+    if not env_path.is_file() or exclusions.is_reference_tree(env_path):
         return values
     try:
         for raw_line in env_path.read_text(encoding="utf-8").splitlines():

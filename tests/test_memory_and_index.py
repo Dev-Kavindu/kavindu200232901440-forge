@@ -10,6 +10,7 @@ from forge.runtime import ForgeRuntime
 from forge.tools.file_tools import EditInput, FileToolSet, MultiEditInput, ReadInput, WriteInput
 from forge.tools.notebook_tools import NotebookEditInput, NotebookToolSet
 from forge.tools.registry import ToolCallRequest
+from forge.workspace import RootKind, WorkspaceRegistry, WorkspaceRoot
 
 
 def test_forge_md_hierarchy_and_remember(tmp_path: Path):
@@ -240,3 +241,45 @@ def test_runtime_write_updates_existing_index_without_rescan(tmp_path: Path):
     assert [item.name for item in runtime.code_index.find_definition("created_symbol")] == [
         "created_symbol"
     ]
+
+
+def test_code_index_and_file_reads_isolate_reference_and_read_only_roots(tmp_path: Path):
+    workspace = tmp_path / "workspace"
+    shared = tmp_path / "shared"
+    reference = workspace / "claude code" / "src new"
+    reference.mkdir(parents=True)
+    shared.mkdir()
+    (workspace / "allowed.py").write_text("def allowed_symbol():\n    pass\n", encoding="utf-8")
+    (reference / "reference.py").write_text(
+        "def reference_only_symbol():\n    pass\n", encoding="utf-8"
+    )
+    (shared / "shared.py").write_text("def shared_symbol():\n    pass\n", encoding="utf-8")
+    registry = WorkspaceRegistry(workspace, additional_roots=[shared])
+
+    index = CodeIndex(workspace, workspace_registry=registry)
+    assert index.index_workspace() == 2
+    assert len(index.find_definition("allowed_symbol")) == 1
+    assert len(index.find_definition("shared_symbol")) == 1
+    assert index.find_definition("reference_only_symbol") == []
+
+    files = FileToolSet(workspace, workspace_registry=registry)
+    assert files.read(ReadInput(path="@additional-1/shared.py")).ok is True
+    rejected = files.write(WriteInput(path="@additional-1/new.py", content="write = True\n"))
+    assert rejected.ok is False
+    assert rejected.error_code == "READ_ONLY_WORKSPACE_ROOT"
+    assert not (shared / "new.py").exists()
+
+
+def test_explicitly_writable_additional_root_allows_file_tool_writes(tmp_path: Path):
+    workspace = tmp_path / "workspace"
+    shared = tmp_path / "shared"
+    workspace.mkdir()
+    shared.mkdir()
+    root = WorkspaceRoot("shared", shared, RootKind.ADDITIONAL_WRITABLE)
+    registry = WorkspaceRegistry(workspace, additional_roots=[root])
+    files = FileToolSet(workspace, workspace_registry=registry)
+
+    result = files.write(WriteInput(path="@shared/new.py", content="def new_symbol():\n    pass\n"))
+
+    assert result.ok is True
+    assert (shared / "new.py").is_file()

@@ -108,6 +108,60 @@ def test_safe_git_generates_commit_message(tmp_path: Path):
     assert "auth.py" in subject
 
 
+def test_safe_git_excludes_reference_candidates_and_rejects_staged_reference(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    reference = repo / "claude code" / "src new"
+    reference.mkdir(parents=True)
+    (reference / "reference.py").write_text("reference = True\n", encoding="utf-8")
+    (repo / "safe.py").write_text("safe = True\n", encoding="utf-8")
+
+    committed = SafeGitIntegration(repo).commit_all("safe change")
+    assert committed.ok is True
+    status = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "claude code" in status
+    assert "safe.py" not in status
+
+    subprocess.run(
+        ["git", "add", "--", "claude code/src new/reference.py"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    (repo / "next.py").write_text("next = True\n", encoding="utf-8")
+    refused = SafeGitIntegration(repo).commit_all("must not include reference")
+
+    assert refused.ok is False
+    assert refused.error_code == "EXCLUDED_PATH_STAGED"
+    assert "reference.py" in refused.stderr
+
+
+def test_safe_git_rejects_staged_symlink_alias_to_reference(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    reference = repo / "claude code" / "src new"
+    reference.mkdir(parents=True)
+    alias = repo / "reference-alias"
+    try:
+        alias.symlink_to(reference, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlink creation is not permitted on this platform.")
+    subprocess.run(["git", "add", "--", "reference-alias"], cwd=repo, check=True, capture_output=True)
+
+    result = SafeGitIntegration(repo).commit_all("must not include reference alias")
+
+    assert result.ok is False
+    assert result.error_code == "EXCLUDED_PATH_STAGED"
+
+
 def test_runtime_registers_safe_git_tools(tmp_path: Path):
     repo = tmp_path / "repo"
     repo.mkdir()

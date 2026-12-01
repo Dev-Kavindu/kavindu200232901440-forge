@@ -9,6 +9,7 @@ from typing import Any, Callable, Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from forge.tools.base import ToolResult
+from forge.workspace import WorkspaceExclusionPolicy
 
 try:
     import tiktoken
@@ -71,9 +72,17 @@ class TokenCounter:
 class ToolOutputStore:
     """Truncates large tool outputs while keeping the full copy retrievable (FR-08)."""
 
-    def __init__(self, store_dir: Optional[Path] = None, max_chars: int = 4000) -> None:
+    def __init__(
+        self,
+        store_dir: Optional[Path] = None,
+        max_chars: int = 4000,
+        exclusion_policy: WorkspaceExclusionPolicy | None = None,
+    ) -> None:
         self.store_dir = store_dir
         self.max_chars = max_chars
+        self.exclusion_policy = exclusion_policy or (
+            WorkspaceExclusionPolicy((store_dir,)) if store_dir is not None else None
+        )
         self._memory_store: dict[str, str] = {}
 
     def process_output(self, raw_output: str) -> tuple[str, Optional[str]]:
@@ -85,6 +94,15 @@ class ToolOutputStore:
             return raw_output, None
 
         artifact_id = hashlib.sha256(raw_output.encode("utf-8")).hexdigest()[:12]
+        if (
+            self.store_dir is not None
+            and self.exclusion_policy is not None
+            and (
+                self.exclusion_policy.is_reference_tree(self.store_dir)
+                or self.exclusion_policy.is_reference_tree(self.store_dir / f"{artifact_id}.txt")
+            )
+        ):
+            raise PermissionError("Artifact storage cannot use the excluded reference tree.")
         self._memory_store[artifact_id] = raw_output
 
         if self.store_dir is not None:
@@ -109,6 +127,8 @@ class ToolOutputStore:
             return self._memory_store[artifact_id]
         if self.store_dir is not None:
             path = self.store_dir / f"{artifact_id}.txt"
+            if self.exclusion_policy is not None and self.exclusion_policy.is_reference_tree(path):
+                raise PermissionError("Artifact retrieval cannot read from the excluded reference tree.")
             if path.is_file():
                 return path.read_text(encoding="utf-8")
         return None

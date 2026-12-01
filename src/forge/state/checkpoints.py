@@ -5,6 +5,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
+from forge.workspace import WorkspaceExclusionPolicy, WorkspaceRegistry
 
 
 _WORKSPACE_IGNORED_DIRS = {
@@ -22,9 +23,13 @@ _WORKSPACE_MAX_FILE_BYTES = 1_048_576
 _WORKSPACE_MAX_TOTAL_BYTES = 33_554_432
 
 
-def snapshot_workspace(workspace_root: Path) -> Optional[dict[str, Optional[str]]]:
+def snapshot_workspace(
+    workspace_root: Path,
+    exclusion_policy: WorkspaceExclusionPolicy | None = None,
+) -> Optional[dict[str, Optional[str]]]:
     """Return bounded SHA-256 fingerprints, or None when a complete scan is unsafe."""
     root = workspace_root.resolve()
+    exclusions = exclusion_policy or WorkspaceExclusionPolicy((root,))
     fingerprints: dict[str, Optional[str]] = {}
     pending = [root]
     entries_seen = 0
@@ -41,6 +46,8 @@ def snapshot_workspace(workspace_root: Path) -> Optional[dict[str, Optional[str]
                 name = entry.name
                 lowered = name.lower()
                 path = Path(entry.path)
+                if exclusions.is_excluded(path, root=root):
+                    continue
                 if entry.is_symlink():
                     if len(fingerprints) >= _WORKSPACE_MAX_FILES:
                         return None
@@ -115,7 +122,13 @@ class SessionState:
 class CheckpointManager:
     """Crash-safe session store with per-turn file snapshots and /rewind support (FR-10)."""
 
-    def __init__(self, workspace_root: Path, session_id: str, store_root: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        workspace_root: Path,
+        session_id: str,
+        store_root: Optional[Path] = None,
+        workspace_registry: WorkspaceRegistry | None = None,
+    ) -> None:
         if (
             not isinstance(session_id, str)
             or not session_id.strip()
@@ -124,10 +137,15 @@ class CheckpointManager:
         ):
             raise ValueError("Session ID must be a non-empty path component without separators.")
 
-        self.workspace_root = workspace_root.resolve()
+        self.workspace_registry = workspace_registry or WorkspaceRegistry(workspace_root)
+        self.workspace_root = self.workspace_registry.primary.path
         self.session_id = session_id
         store_path = (store_root or (self.workspace_root / ".forge" / "sessions")).resolve()
+        if self.workspace_registry.exclusions.is_reference_tree(store_path):
+            raise PermissionError("Checkpoint storage cannot use the excluded reference tree.")
         self.session_dir = (store_path / session_id).resolve()
+        if self.workspace_registry.exclusions.is_reference_tree(self.session_dir):
+            raise PermissionError("Checkpoint storage cannot use the excluded reference tree.")
         try:
             self.session_dir.relative_to(store_path)
         except ValueError:
@@ -142,11 +160,13 @@ class CheckpointManager:
         self.current_turn = 0
 
     def _resolve_workspace_file(self, rel: str) -> tuple[str, Path]:
-        abs_path = (self.workspace_root / rel).resolve()
         try:
-            normalized = abs_path.relative_to(self.workspace_root).as_posix()
-        except ValueError:
-            raise PermissionError(f"Checkpoint path is outside workspace: {rel}")
+            abs_path = self.workspace_registry.resolve_path(rel)
+            normalized = self.workspace_registry.display_path(abs_path)
+            if not self.workspace_registry.root_for(abs_path).writable:
+                raise PermissionError(f"Checkpoint path is in a read-only workspace root: {rel}")
+        except PermissionError:
+            raise PermissionError(f"Checkpoint path is outside workspace or excluded: {rel}") from None
         return normalized, abs_path
 
     def _store_blob(self, data: bytes) -> str:
@@ -208,8 +228,11 @@ class CheckpointManager:
 
         # Restore every file tracked across the session to its exact state at target_turn
         all_known_files = self._tracked_files.union(target_files.keys())
-        for rel in all_known_files:
-            _, abs_path = self._resolve_workspace_file(rel)
+        resolved_files = {
+            rel: self._resolve_workspace_file(rel)[1]
+            for rel in all_known_files
+        }
+        for rel, abs_path in resolved_files.items():
             digest = target_files.get(rel)
             if digest is None:
                 if abs_path.exists():
@@ -240,9 +263,15 @@ class CheckpointManager:
         workspace_root: Path,
         session_id: str,
         store_root: Optional[Path] = None,
+        workspace_registry: WorkspaceRegistry | None = None,
     ) -> tuple["CheckpointManager", SessionState]:
         """Resume an interrupted or kill -9 terminated session from disk (forge --resume)."""
-        manager = cls(workspace_root=workspace_root, session_id=session_id, store_root=store_root)
+        manager = cls(
+            workspace_root=workspace_root,
+            session_id=session_id,
+            store_root=store_root,
+            workspace_registry=workspace_registry,
+        )
         if not manager.session_file.exists():
             raise FileNotFoundError(f"Session '{session_id}' not found for resume.")
 

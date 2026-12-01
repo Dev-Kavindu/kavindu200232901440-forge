@@ -3,6 +3,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+from forge.workspace import WorkspaceRegistry
 
 FORBIDDEN_PUSH_FLAGS = {"--force", "-f", "--force-with-lease", "--force-if-includes"}
 
@@ -20,8 +21,13 @@ class GitActionResult:
 class SafeGitIntegration:
     """Creates branches, commits with generated messages, and drafts PRs. Never force-pushes (FR-14)."""
 
-    def __init__(self, repo_root: Path) -> None:
+    def __init__(
+        self,
+        repo_root: Path,
+        workspace_registry: WorkspaceRegistry | None = None,
+    ) -> None:
         self.repo_root = repo_root.resolve()
+        self.workspace_registry = workspace_registry or WorkspaceRegistry(self.repo_root)
 
     def _git(self, args: list[str]) -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -41,21 +47,99 @@ class SafeGitIntegration:
 
     def generate_commit_message(self) -> str:
         """Generate a deterministic message from the current working-tree changes."""
-        status = self._git(["status", "--porcelain"])
-        if status.returncode != 0 or not status.stdout.strip():
+        paths, error = self._changed_paths()
+        if error or not paths:
             return "FORGE: update workspace"
-        paths = [line[3:].strip() for line in status.stdout.splitlines() if line.strip()]
         if len(paths) == 1:
             return f"FORGE: update {paths[0]}"
         return f"FORGE: update {len(paths)} files"
 
+    def _git_path_list(self, args: list[str]) -> tuple[list[str], Optional[str]]:
+        proc = self._git(args)
+        if proc.returncode != 0:
+            return [], proc.stderr.strip() or "Could not enumerate changed Git paths."
+        return [path for path in proc.stdout.split("\x00") if path], None
+
+    def _changed_paths(self) -> tuple[list[str], Optional[str]]:
+        paths: set[str] = set()
+        for args in (
+            ["diff", "--no-renames", "--name-only", "-z"],
+            ["diff", "--cached", "--no-renames", "--name-only", "-z"],
+            ["ls-files", "--others", "--exclude-standard", "-z"],
+        ):
+            listed, error = self._git_path_list(args)
+            if error is not None:
+                return [], error
+            paths.update(listed)
+        safe: list[str] = []
+        for relative in sorted(paths):
+            candidate = self.repo_root / relative
+            if self.workspace_registry.is_excluded(candidate):
+                continue
+            try:
+                self.workspace_registry.resolve_path(candidate)
+            except PermissionError:
+                continue
+            safe.append(relative)
+        return safe, None
+
+    def _staged_excluded_paths(self) -> tuple[list[str], Optional[str]]:
+        staged, error = self._git_path_list([
+            "diff", "--cached", "--no-renames", "--name-only", "-z"
+        ])
+        if error is not None:
+            return [], error
+        excluded = []
+        for relative in staged:
+            candidate = self.repo_root / relative
+            if self.workspace_registry.is_excluded(candidate):
+                excluded.append(relative)
+                continue
+            try:
+                self.workspace_registry.resolve_path(candidate)
+            except PermissionError:
+                excluded.append(relative)
+        return excluded, None
+
     def commit_all(self, message: Optional[str] = None) -> GitActionResult:
-        add_proc = self._git(["add", "-A"])
+        excluded, list_error = self._staged_excluded_paths()
+        if list_error is not None:
+            return GitActionResult(ok=False, message="Could not verify staged paths.", stderr=list_error)
+        if excluded:
+            return GitActionResult(
+                ok=False,
+                message="Commit refused because excluded workspace paths are already staged.",
+                stderr=", ".join(excluded),
+                error_code="EXCLUDED_PATH_STAGED",
+            )
+
+        paths, list_error = self._changed_paths()
+        if list_error is not None:
+            return GitActionResult(ok=False, message="Could not enumerate commit candidates.", stderr=list_error)
+        if not paths:
+            return GitActionResult(ok=False, message="No commit-safe changes.")
+
+        pathspecs = [f":(literal){path}" for path in paths]
+        add_proc = self._git(["add", "-A", "--", *pathspecs])
         if add_proc.returncode != 0:
             return GitActionResult(ok=False, message="git add failed.", stderr=add_proc.stderr.strip())
 
-        status = self._git(["status", "--porcelain"])
-        if not status.stdout.strip():
+        excluded, list_error = self._staged_excluded_paths()
+        if list_error is not None:
+            return GitActionResult(ok=False, message="Could not verify staged paths.", stderr=list_error)
+        if excluded:
+            return GitActionResult(
+                ok=False,
+                message="Commit refused because excluded workspace paths are staged.",
+                stderr=", ".join(excluded),
+                error_code="EXCLUDED_PATH_STAGED",
+            )
+        staged, list_error = self._git_path_list([
+            "diff", "--cached", "--no-renames", "--name-only", "-z"
+        ])
+        if list_error is not None:
+            return GitActionResult(ok=False, message="Could not verify staged paths.", stderr=list_error)
+        if not staged:
             return GitActionResult(ok=False, message="Nothing to commit.")
 
         resolved_message = message.strip() if message and message.strip() else self.generate_commit_message()

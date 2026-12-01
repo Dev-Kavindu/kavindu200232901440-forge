@@ -17,6 +17,7 @@ from forge.policy.redactor import SecretRedactor
 from forge.runtime import ForgeRuntime
 from forge.state.checkpoints import CheckpointManager
 from forge.tools.registry import ToolCallRequest, ToolRegistry
+from forge.tools.file_tools import ReadInput
 from forge.orchestrator.providers import GeminiProviderAdapter, OpenAIProviderAdapter
 from forge.policy.shell_ast import extract_shell_commands
 
@@ -43,11 +44,40 @@ def test_full_runtime_composition_with_mocked_provider(tmp_path: Path):
     assert runtime.memory is not None
     assert runtime.checkpoints is not None
     assert runtime.telemetry is not None
-
     loop = runtime.create_loop()
     result = loop.run("Test runtime")
     assert result.status == "completed"
     assert "offline integration response" in result.final_message
+
+
+def test_runtime_prompt_discovery_and_additional_root_isolation(tmp_path: Path):
+    workspace = tmp_path / "workspace"
+    shared = tmp_path / "shared"
+    reference = workspace / "claude code" / "src new"
+    reference.mkdir(parents=True)
+    shared.mkdir()
+    (workspace / "pyproject.toml").write_text("[project]\nname='workspace'\n", encoding="utf-8")
+    (workspace / "allowed.py").write_text("allowed = True\n", encoding="utf-8")
+    (reference / "reference.py").write_text(
+        "def reference_only():\n    pass\n", encoding="utf-8"
+    )
+    (reference / "package.json").write_text("{}", encoding="utf-8")
+    (shared / "shared.py").write_text("shared_marker = True\n", encoding="utf-8")
+
+    runtime = ForgeRuntime(
+        workspace_root=workspace,
+        additional_workspace_roots=[shared],
+        dry_run=True,
+    )
+    prompt = runtime._build_static_system_prompt()
+
+    assert "allowed.py" in prompt
+    assert "@additional-1/shared.py" in prompt
+    assert "claude code" not in prompt.casefold()
+    assert "src new" not in prompt.casefold()
+    assert runtime.code_index.index_workspace() == 2
+    assert runtime.code_index.find_definition("reference_only") == []
+    assert runtime.file_tools.read(ReadInput(path="@additional-1/shared.py")).ok is True
 
 
 def test_runtime_automatically_loads_project_permission_rules(tmp_path: Path):
