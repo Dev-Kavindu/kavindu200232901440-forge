@@ -181,6 +181,46 @@ def test_runtime_read_artifact_is_read_only_and_not_truncated_again(tmp_path: Pa
     assert "OUTPUT TRUNCATED" not in observed["content"]
 
 
+def test_runtime_read_routes_artifact_id_without_retruncating(tmp_path: Path):
+    runtime = ForgeRuntime(
+        workspace_root=tmp_path,
+        permission_mode=PermissionMode.PLAN,
+        dry_run=True,
+    )
+    full_output = "Y" * 6000
+    _, artifact_id = runtime.context.output_store.process_output(full_output)
+    assert artifact_id is not None
+    observed: dict[str, str] = {}
+
+    def model_fn(messages, schemas):
+        if not any(message.get("role") == "tool" for message in messages):
+            return ModelTurnResponse(
+                content="Reading the offloaded artifact through Read.",
+                tool_calls=[ToolCallRequest(
+                    call_id="artifact-via-read",
+                    tool_name="Read",
+                    arguments={"artifact_id": artifact_id, "force_refresh": True},
+                )],
+            )
+        observed["content"] = next(
+            message["content"] for message in messages if message.get("role") == "tool"
+        )
+        return ModelTurnResponse(content="Artifact read complete")
+
+    loop = AgenticLoop(
+        model_fn=model_fn,
+        registry=runtime.registry,
+        output_store=runtime.context.output_store,
+    )
+    loop_result = loop.run("Read the full artifact")
+
+    assert loop_result.status == "completed"
+    payload = json.loads(observed["content"])
+    assert payload["output"]["artifact_id"] == artifact_id
+    assert payload["output"]["content"] == full_output
+    assert "OUTPUT TRUNCATED" not in observed["content"]
+
+
 def test_token_counter_includes_tool_call_names_and_arguments():
     counter = TokenCounter()
     plain = [{"role": "assistant", "content": "Calling a tool", "tool_calls": []}]

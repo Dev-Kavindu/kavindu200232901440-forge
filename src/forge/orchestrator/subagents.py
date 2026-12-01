@@ -244,7 +244,12 @@ class SubagentScheduler:
             telemetry=self.telemetry or template.telemetry,
         )
         code_index = CodeIndex(worktree_path)
-        file_tools = FileToolSet(worktree_path, on_change=code_index.update_file)
+        artifact_tool = template._tools.get("ReadArtifact")
+        file_tools = FileToolSet(
+            worktree_path,
+            on_change=code_index.update_file,
+            artifact_reader=artifact_tool.handler if artifact_tool is not None else None,
+        )
         sandbox = self.sandbox_factory(worktree_path) if self.sandbox_factory is not None else None
         notebook_tools = NotebookToolSet(
             worktree_path,
@@ -255,7 +260,7 @@ class SubagentScheduler:
         search_tools = SearchAndTodoToolSet(worktree_path)
         bash = PersistentBashTool(worktree_path, confine_to_workspace=True, sandbox=sandbox)
         core_tools = {
-            "Read": ("Read a text file; prefer offset/limit for targeted line ranges.", ReadInput, file_tools.read, lambda p: p.path),
+            "Read": ("Read a text file or artifact; prefer offset/limit for targeted line ranges.", ReadInput, file_tools.read, lambda p: p.path or p.artifact_id or ""),
             "Write": ("Create or replace a text file.", WriteInput, file_tools.write, lambda p: p.path),
             "Edit": ("Apply one exact text edit.", EditInput, file_tools.edit, lambda p: p.path),
             "MultiEdit": ("Apply multiple exact text edits atomically.", MultiEditInput, file_tools.multi_edit, lambda p: p.path),

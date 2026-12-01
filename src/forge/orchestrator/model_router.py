@@ -174,6 +174,7 @@ class ModelRouter:
         min_request_interval_sec: float = 4.0,
         status_callback: Optional[Callable[[str], None]] = None,
         random_fn: Callable[[float, float], float] = random.uniform,
+        max_retry_delay_sec: float = 2.0,
     ) -> None:
         if not providers:
             raise ValueError("ModelRouter requires at least 1 configured provider.")
@@ -189,6 +190,7 @@ class ModelRouter:
         self.min_request_interval_sec = max(0.0, min_request_interval_sec)
         self.status_callback = status_callback
         self.random_fn = random_fn
+        self.max_retry_delay_sec = max(0.0, max_retry_delay_sec)
         self._balancer_lock = threading.Lock()
         self._model_cooldowns: dict[str, float] = {}
         self._model_cooldown_attempts: dict[str, int] = {}
@@ -227,7 +229,12 @@ class ModelRouter:
                 self._model_cooldowns.pop(model, None)
             return remaining
 
-    def _next_free_tier_model(self, cooled_model: str, role: str = "default") -> Optional[str]:
+    def _next_free_tier_model(
+        self,
+        cooled_model: str,
+        role: str = "default",
+        wait_if_all_cooling: bool = True,
+    ) -> Optional[str]:
         if role in GEMINI_CODING_ROLES:
             # Strong models precede lite fallbacks even after a lite model fails.
             candidates = [model for model in GEMINI_FREE_TIER_MODELS if model != cooled_model]
@@ -250,7 +257,7 @@ class ModelRouter:
             for model in GEMINI_FREE_TIER_MODELS
             if self._cooldown_remaining(model) > 0.0
         ]
-        if remaining:
+        if remaining and wait_if_all_cooling:
             wait = min(65.0, min(remaining))
             if self.status_callback:
                 self.status_callback(
@@ -262,7 +269,12 @@ class ModelRouter:
                     return candidate
         return None
 
-    def _prepare_free_tier_gemini(self, cfg: ProviderConfig, role: str = "default") -> bool:
+    def _prepare_free_tier_gemini(
+        self,
+        cfg: ProviderConfig,
+        role: str = "default",
+        wait_if_all_cooling: bool = True,
+    ) -> bool:
         if cfg.model not in GEMINI_FREE_TIER_MODELS:
             return False
         if role in GEMINI_CODING_ROLES and cfg.model in GEMINI_LITE_MODELS:
@@ -275,19 +287,22 @@ class ModelRouter:
                 ),
                 None,
             )
-            if not next_model:
-                return False
-            old_model = cfg.model
-            cfg.model = next_model
-            if hasattr(cfg.adapter, "model"):
-                cfg.adapter.model = next_model
-            status = f"Upgrading coding model from {old_model} to {next_model}"
-            if self.status_callback:
-                self.status_callback(status)
-            return True
+            if next_model:
+                old_model = cfg.model
+                cfg.model = next_model
+                if hasattr(cfg.adapter, "model"):
+                    cfg.adapter.model = next_model
+                status = f"Upgrading coding model from {old_model} to {next_model}"
+                if self.status_callback:
+                    self.status_callback(status)
+                return True
         if self._cooldown_remaining(cfg.model) == 0.0:
             return False
-        next_model = self._next_free_tier_model(cfg.model, role=role)
+        next_model = self._next_free_tier_model(
+            cfg.model,
+            role=role,
+            wait_if_all_cooling=wait_if_all_cooling,
+        )
         if next_model:
             old_model = cfg.model
             cfg.model = next_model
@@ -325,9 +340,9 @@ class ModelRouter:
 
     def _retry_delay(self, attempt: int, retry_after: Optional[float] = None) -> float:
         if retry_after is not None:
-            return max(0.0, retry_after)
+            return min(self.max_retry_delay_sec, max(0.0, retry_after))
         jitter = self.random_fn(0.0, self.base_delay_sec)
-        return self.base_delay_sec * (2**attempt) + jitter
+        return min(self.max_retry_delay_sec, self.base_delay_sec * (2**attempt) + jitter)
 
     def call(
         self,
@@ -340,15 +355,28 @@ class ModelRouter:
         safe_messages = self.redactor.redact_messages(messages)
         last_error: Optional[Exception] = None
 
-        for provider_name in chain:
+        for provider_index, provider_name in enumerate(chain):
             cfg = self.providers[provider_name]
+            has_fallback_provider = provider_index + 1 < len(chain)
             for attempt in range(self.max_retries + 1):
                 if provider_name == "gemini" and cfg.model in GEMINI_FREE_TIER_MODELS:
-                    rotated = self._prepare_free_tier_gemini(cfg, role=role)
+                    rotated = self._prepare_free_tier_gemini(
+                        cfg,
+                        role=role,
+                        wait_if_all_cooling=not has_fallback_provider,
+                    )
                     if rotated:
                         status = f"Rotating Gemini free-tier model to {cfg.model}"
                         if self.status_callback:
                             self.status_callback(status)
+                    if self._cooldown_remaining(cfg.model) > 0.0:
+                        if has_fallback_provider:
+                            if self.status_callback:
+                                self.status_callback(
+                                    f"Gemini model {cfg.model} is cooling down — failing over"
+                                )
+                            break
+                        continue
                 if not self._pacing_wait(cfg):
                     continue
 
@@ -386,7 +414,10 @@ class ModelRouter:
                 except ProviderError as err:
                     self.cost_meter.rollback_reservation(reservation_id, estimated_cost)
                     last_error = err
-                    if provider_name == "gemini" and cfg.model in GEMINI_FREE_TIER_MODELS and err.status_code == 429:
+                    is_gemini_free_tier = (
+                        provider_name == "gemini" and cfg.model in GEMINI_FREE_TIER_MODELS
+                    )
+                    if is_gemini_free_tier and (err.status_code == 429 or err.status_code >= 500):
                         old_model = cfg.model
                         retry_after = err.retry_after
                         message_lower = str(err).lower()
@@ -399,48 +430,51 @@ class ModelRouter:
                             daily=daily_exhausted,
                             minimum_cooldown=GEMINI_TRANSIENT_COOLDOWN_SECONDS,
                         )
-                        next_model = self._next_free_tier_model(cfg.model, role=role)
+                        if daily_exhausted and has_fallback_provider:
+                            if self.status_callback:
+                                self.status_callback(
+                                    f"Daily quota exhausted on {old_model} — failing over"
+                                )
+                            break
+                        next_model = self._next_free_tier_model(
+                            old_model,
+                            role=role,
+                            wait_if_all_cooling=not has_fallback_provider,
+                        )
                         if next_model:
                             cfg.model = next_model
                             if hasattr(cfg.adapter, "model"):
                                 cfg.adapter.model = next_model
-                            status = (
-                                f"Rate limit on {old_model} — rotating to {next_model}"
-                            )
+                            label = "Rate limit" if err.status_code == 429 else "Server error"
                             if self.status_callback:
-                                self.status_callback(status)
-                        else:
-                            status = f"Rate limit on {old_model} — waiting {cooldown:.0f}s"
+                                self.status_callback(
+                                    f"{label} on {old_model} — rotating to {next_model}"
+                                )
+                            if not has_fallback_provider and err.status_code >= 500 and attempt < self.max_retries:
+                                self.sleep_fn(self._retry_delay(attempt, err.retry_after))
+                            continue
+                        if has_fallback_provider:
                             if self.status_callback:
-                                self.status_callback(status)
-                        continue
+                                self.status_callback(
+                                    f"{old_model} unavailable for {cooldown:.0f}s — failing over"
+                                )
+                            break
 
-                    gemini_server_error = (
-                        provider_name == "gemini"
-                        and role in GEMINI_CODING_ROLES
-                        and cfg.model in GEMINI_FREE_TIER_MODELS
-                        and err.status_code >= 500
-                    )
-                    if gemini_server_error:
-                        self._mark_gemini_cooldown(
-                            cfg.model,
-                            minimum_cooldown=GEMINI_TRANSIENT_COOLDOWN_SECONDS,
-                        )
+                    if (
+                        err.is_retryable
+                        and has_fallback_provider
+                        and err.retry_after is not None
+                        and err.retry_after > self.max_retry_delay_sec
+                    ):
+                        if self.status_callback:
+                            self.status_callback(
+                                f"{provider_name} requested a {err.retry_after:.0f}s retry delay — failing over"
+                            )
+                        break
+
                     if err.is_retryable and attempt < self.max_retries:
                         delay = self._retry_delay(attempt, err.retry_after)
                         self.sleep_fn(delay)
-                        if gemini_server_error:
-                            old_model = cfg.model
-                            next_model = self._next_free_tier_model(old_model, role=role)
-                            if next_model and next_model != old_model:
-                                cfg.model = next_model
-                                if hasattr(cfg.adapter, "model"):
-                                    cfg.adapter.model = next_model
-                                status = (
-                                    f"Server error on {old_model} — retrying with {next_model}"
-                                )
-                                if self.status_callback:
-                                    self.status_callback(status)
                         continue
                     break
 

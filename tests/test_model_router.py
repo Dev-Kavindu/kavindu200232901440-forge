@@ -336,9 +336,89 @@ def test_free_tier_rotation_429_sequence():
     # The mock adapter itself sees cfg.model changes only if the ProviderConfig adapter
     # exposes a mutable model attribute. Verify rotation by inspecting status/cooldowns.
     provider, response = router.call("implementer", [{"role": "user", "content": "work"}], [])
-    assert provider == "gemini"
-    assert response.content
-    assert any("rotating" in status.lower() for status in statuses)
+    assert provider == "openai"
+    assert response.content == "fallback"
+    assert attempts["gemini"] == 4
+    assert sleeps == []
+    assert any("failing over" in status.lower() for status in statuses)
+
+
+@pytest.mark.parametrize("status_code", [429, 503], ids=["rate-limit", "server-error"])
+def test_router_fails_over_without_sleeping_on_long_retry_after(status_code: int):
+    primary_attempts = {"count": 0}
+    sleeps: list[float] = []
+    statuses: list[str] = []
+
+    def rate_limited_primary(messages, schemas):
+        primary_attempts["count"] += 1
+        raise ProviderError(
+            "Provider requested a long cooldown",
+            status_code=status_code,
+            retry_after=300.0,
+        )
+
+    def healthy_fallback(messages, schemas):
+        return ModelTurnResponse(content="fallback succeeded", input_tokens=10, output_tokens=5, cost_usd=0.001)
+
+    router = ModelRouter(
+        providers={
+            "primary": ProviderConfig(name="primary", model="primary-model", adapter=rate_limited_primary),
+            "fallback": ProviderConfig(name="fallback", model="fallback-model", adapter=healthy_fallback),
+        },
+        role_routes={"default": ["primary", "fallback"]},
+        max_retries=3,
+        free_tier_pacing=False,
+        sleep_fn=sleeps.append,
+        status_callback=statuses.append,
+    )
+
+    provider, response = router.call("default", [{"role": "user", "content": "work"}], [])
+
+    assert provider == "fallback"
+    assert response.content == "fallback succeeded"
+    assert primary_attempts["count"] == 1
+    assert sleeps == []
+    assert any("failing over" in status.lower() for status in statuses)
+    assert router.cost_meter.reserved_usd == 0.0
+
+
+def test_router_daily_quota_fails_over_without_burning_other_free_tier_models():
+    gemini_attempts = {"count": 0}
+    sleeps: list[float] = []
+    statuses: list[str] = []
+
+    def daily_quota_exhausted(messages, schemas):
+        gemini_attempts["count"] += 1
+        raise ProviderError(
+            "Daily quota exceeded for this project",
+            status_code=429,
+            retry_after=900.0,
+        )
+
+    def healthy_fallback(messages, schemas):
+        return ModelTurnResponse(content="paid fallback succeeded", input_tokens=10, output_tokens=5, cost_usd=0.001)
+
+    router = ModelRouter(
+        providers={
+            "gemini": ProviderConfig(name="gemini", model="gemini-3.8-flash", adapter=daily_quota_exhausted),
+            "openai": ProviderConfig(name="openai", model="gpt-6.2-sol", adapter=healthy_fallback),
+        },
+        role_routes={"implementer": ["gemini", "openai"]},
+        max_retries=4,
+        free_tier_pacing=False,
+        sleep_fn=sleeps.append,
+        status_callback=statuses.append,
+    )
+
+    provider, response = router.call("implementer", [{"role": "user", "content": "work"}], [])
+
+    assert provider == "openai"
+    assert response.content == "paid fallback succeeded"
+    assert gemini_attempts["count"] == 1
+    assert sleeps == []
+    assert any("daily quota exhausted" in status.lower() for status in statuses)
+    assert router._cooldown_remaining("gemini-3.8-flash") >= 899.0
+    assert router.cost_meter.reserved_usd == 0.0
 
 
 def test_retry_after_sets_only_specific_model_cooldown():

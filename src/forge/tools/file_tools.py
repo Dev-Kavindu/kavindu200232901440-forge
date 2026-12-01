@@ -6,7 +6,8 @@ import os
 import threading
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+from forge.context.engine import ReadArtifactInput
 from .base import StaleWriteTracker, ToolResult, atomic_write_text
 
 
@@ -27,12 +28,19 @@ def _error(code: str, message: str, next_action: str) -> ToolResult:
 
 
 class ReadInput(BaseModel):
-    path: str = Field(..., description="Path to the file to read.")
+    path: Optional[str] = Field(None, description="Path to the file to read. Provide exactly one of path or artifact_id.")
+    artifact_id: Optional[str] = Field(None, description="Artifact identifier from a truncated tool output; routed to ReadArtifact.")
     start_line: Optional[int] = Field(None, ge=1, description="1-based start line (inclusive); alternative to offset.")
     end_line: Optional[int] = Field(None, ge=1, description="1-based end line (inclusive); alternative to limit.")
     offset: Optional[int] = Field(None, ge=0, description="Zero-based line offset for a targeted read.")
     limit: Optional[int] = Field(None, ge=1, description="Maximum lines to return from offset or start_line.")
     force_refresh: bool = Field(False, description="Force re-reading the requested line range even if unchanged.")
+
+    @model_validator(mode="after")
+    def _validate_target(self) -> "ReadInput":
+        if bool(self.path) == bool(self.artifact_id):
+            raise ValueError("Provide exactly one of 'path' or 'artifact_id'.")
+        return self
 
 
 class WriteInput(BaseModel):
@@ -64,11 +72,15 @@ class FileToolSet:
         workspace_root: Path,
         tracker: Optional[StaleWriteTracker] = None,
         on_change: Optional[Callable[[str], None]] = None,
+        artifact_reader: Optional[Callable[[ReadArtifactInput], ToolResult]] = None,
     ) -> None:
         self.workspace_root = workspace_root.resolve()
         self.tracker = tracker or StaleWriteTracker()
         self.on_change = on_change
+        self.artifact_reader = artifact_reader
         self._read_cache: dict[tuple[Path, int, int], str] = {}
+        self._covered_ranges: dict[Path, set[tuple[int, int]]] = {}
+        self._file_digests: dict[Path, str] = {}
         self._read_cache_lock = threading.Lock()
 
     def _notify_change(self, path: Path) -> None:
@@ -80,6 +92,8 @@ class FileToolSet:
             stale_keys = [key for key in self._read_cache if key[0] == path]
             for key in stale_keys:
                 del self._read_cache[key]
+            self._covered_ranges.pop(path, None)
+            self._file_digests.pop(path, None)
 
     def _resolve_path(self, raw_path: str) -> Path:
         if os.name != "nt" and (PureWindowsPath(raw_path).drive or raw_path.startswith("\\")):
@@ -101,6 +115,25 @@ class FileToolSet:
         )
 
     def read(self, params: ReadInput) -> ToolResult:
+        if params.artifact_id is not None:
+            if self.artifact_reader is None:
+                return _error(
+                    "ARTIFACT_READ_UNAVAILABLE",
+                    "Artifact reads are not available in this tool context.",
+                    "Use ReadArtifact when it is registered, or provide a workspace file path.",
+                )
+            return self.artifact_reader(ReadArtifactInput(
+                artifact_id=params.artifact_id,
+                start_line=params.start_line,
+                end_line=params.end_line,
+                offset=params.offset,
+                limit=params.limit,
+                force_refresh=params.force_refresh,
+            ))
+
+        raw_path = params.path
+        if raw_path is None:
+            return _error("INVALID_ARGUMENTS", "A file path is required.", "Provide path or artifact_id.")
         start_line = params.start_line
         end_line = params.end_line
         if params.offset is not None:
@@ -128,16 +161,16 @@ class FileToolSet:
                 "Provide a valid 1-based inclusive line range.",
             )
         try:
-            path = self._resolve_path(params.path)
+            path = self._resolve_path(raw_path)
         except PermissionError:
-            return self._outside_workspace_result(params.path)
+            return self._outside_workspace_result(raw_path)
         except OSError as err:
-            return _error("FILE_READ_ERROR", f"Could not resolve '{params.path}': {err}", "Check the path and retry.")
+            return _error("FILE_READ_ERROR", f"Could not resolve '{raw_path}': {err}", "Check the path and retry.")
         if not path.is_file():
             return ToolResult(
                 ok=False,
                 error_code="FILE_NOT_FOUND",
-                error_message=f"File not found: {params.path}",
+                error_message=f"File not found: {raw_path}",
                 next_action="Use Glob to locate the correct file path.",
             )
 
@@ -146,23 +179,23 @@ class FileToolSet:
             data = path.read_bytes()
             self.tracker.record_read(path)
         except OSError as err:
-            return _error("FILE_READ_ERROR", f"Could not read '{params.path}': {err}", "Check file permissions and retry.")
+            return _error("FILE_READ_ERROR", f"Could not read '{raw_path}': {err}", "Check file permissions and retry.")
 
         if suffix in IMAGE_MIME_TYPES:
-            return self._read_image(params.path, data, suffix)
+            return self._read_image(raw_path, data, suffix)
         if suffix == ".ipynb":
-            return self._read_notebook(params.path, data)
+            return self._read_notebook(raw_path, data)
         if suffix == ".pdf":
-            return self._read_pdf(params.path, data)
+            return self._read_pdf(raw_path, data)
         if suffix == ".docx":
-            return self._read_docx(params.path, data)
+            return self._read_docx(raw_path, data)
 
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             return _error(
                 "UNREADABLE_BINARY",
-                f"'{params.path}' is binary or not UTF-8 encoded and has no supported document reader.",
+                f"'{raw_path}' is binary or not UTF-8 encoded and has no supported document reader.",
                 "Use an appropriate format-specific tool or convert the file to text.",
             )
         lines = text.splitlines()
@@ -180,17 +213,38 @@ class FileToolSet:
 
         digest = hashlib.sha256(data).hexdigest()[:12]
         cache_key = (path, start, end)
+        full_read_requested = (
+            start_line is None and end_line is None and params.offset is None and params.limit is None
+        )
         with self._read_cache_lock:
-            if not params.force_refresh and self._read_cache.get(cache_key) == digest:
+            previous_digest = self._file_digests.get(path)
+            covered = self._covered_ranges.get(path, set())
+            exact_cached = self._read_cache.get(cache_key) == digest
+            range_cached = any(
+                covered_start <= start and end <= covered_end
+                for covered_start, covered_end in covered
+            )
+            if (
+                not params.force_refresh
+                and previous_digest == digest
+                and covered
+                and (exact_cached or range_cached or full_read_requested)
+            ):
+                ranges = ", ".join(
+                    f"{covered_start + 1}-{covered_end}"
+                    for covered_start, covered_end in sorted(covered)
+                )
                 return ToolResult(
                     ok=True,
                     output={
-                        "path": params.path,
+                        "path": raw_path,
                         "total_lines": len(lines),
                         "cached": True,
+                        "covered_ranges": ranges,
                         "content": (
-                            f"[Cached] '{params.path}' is unchanged since last read (sha256:{digest}). "
-                            "Refer to the earlier read, use offset/limit for another range, or pass force_refresh=true."
+                            f"[Cached] '{raw_path}' is unchanged since last read. "
+                            f"Previously read lines: {ranges}. Reuse the earlier content or request only "
+                            "another offset/limit range; pass force_refresh=true for an intentional full re-read."
                         ),
                         **range_metadata,
                     },
@@ -199,13 +253,18 @@ class FileToolSet:
                         "offset/limit range instead of the full file."
                     ),
                 )
+            if previous_digest != digest:
+                covered = set()
+            covered.add((start, end))
+            self._covered_ranges[path] = covered
+            self._file_digests[path] = digest
             self._read_cache[cache_key] = digest
 
         numbered = [f"{i}: {line}" for i, line in enumerate(selected, start=start + 1)]
         return ToolResult(
             ok=True,
             output={
-                "path": params.path,
+                "path": raw_path,
                 "total_lines": len(lines),
                 "content": "\n".join(numbered),
                 **range_metadata,

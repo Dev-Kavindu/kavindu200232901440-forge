@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 from forge.context.engine import ArtifactToolSet, ReadArtifactInput, ToolOutputStore
 from forge.policy.redactor import SecretRedactor
@@ -178,6 +179,56 @@ def test_repeated_identical_read_returns_short_cached_notice(tmp_path: Path):
     assert "const line199 = 199;" not in second.output["content"]
     assert len(second.output["content"]) < 300
     assert "offset/limit" in second.next_action
+
+
+def test_read_requires_exactly_one_path_or_artifact_id():
+    with pytest.raises(ValidationError):
+        ReadInput()
+    with pytest.raises(ValidationError):
+        ReadInput(path="sample.txt", artifact_id="artifact-1")
+
+
+def test_read_routes_artifact_id_and_preserves_targeted_range(tmp_path: Path):
+    store = ToolOutputStore(max_chars=8)
+    full_output = "first\nsecond\nthird"
+    _, artifact_id = store.process_output(full_output)
+    assert artifact_id is not None
+    artifact_tools = ArtifactToolSet(store)
+    files = FileToolSet(tmp_path, artifact_reader=artifact_tools.read)
+
+    first = files.read(ReadInput(
+        artifact_id=f"{artifact_id}.txt",
+        start_line=2,
+        end_line=2,
+    ))
+
+    assert first.ok is True
+    assert first.output["artifact_id"] == artifact_id
+    assert first.output["content"] == "second"
+    assert first.output["start_line"] == 2
+    assert first.output["end_line"] == 2
+
+    repeated = files.read(ReadInput(artifact_id=artifact_id, offset=1, limit=1))
+    assert repeated.ok is True
+    assert repeated.output["cached"] is True
+    assert repeated.output["content"] != "second"
+    assert "reuse prior output" in repeated.next_action.lower()
+
+
+def test_targeted_read_ranges_are_cached_independently(tmp_path: Path):
+    target = tmp_path / "sample.txt"
+    target.write_text("line1\nline2\nline3\nline4\nline5\n", encoding="utf-8")
+    tools = FileToolSet(tmp_path)
+
+    first = tools.read(ReadInput(path="sample.txt", offset=0, limit=2))
+    repeated = tools.read(ReadInput(path="sample.txt", offset=0, limit=2))
+    next_range = tools.read(ReadInput(path="sample.txt", offset=2, limit=2))
+
+    assert first.output["content"] == "1: line1\n2: line2"
+    assert repeated.output["cached"] is True
+    assert "line1" not in repeated.output["content"]
+    assert next_range.output["content"] == "3: line3\n4: line4"
+    assert not next_range.output.get("cached", False)
 
 
 def test_edit_miss_recommends_targeted_line_read(tmp_path: Path):

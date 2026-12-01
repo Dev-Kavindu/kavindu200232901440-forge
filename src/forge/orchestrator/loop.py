@@ -1,3 +1,4 @@
+import json
 import threading
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
@@ -6,10 +7,14 @@ from pydantic import BaseModel, Field
 from forge.context.engine import ToolOutputStore
 from forge.policy.hooks import HookEvent, HookRunner
 from forge.state.telemetry import TelemetryTracer, TraceSpan, TranscriptRecorder
+from forge.tools.base import ToolResult
 from forge.tools.bash_tool import PersistentBashTool
 from forge.tools.registry import ToolCallRequest, ToolRegistry
 
 MUTATING_FILE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
+READ_TOOLS = {"Read", "ReadArtifact"}
+DIAGNOSTIC_TOOLS = READ_TOOLS | {"Glob", "Grep", "SymbolSearch", "BashJobStatus"}
+NO_PROGRESS_STOP_REASON = "NO_PROGRESS"
 
 
 class BudgetExceededError(Exception):
@@ -20,6 +25,11 @@ class LoopLimits(BaseModel):
     max_turns: int = Field(35, ge=1)
     max_tokens: int = Field(500_000, ge=1)
     max_cost_usd: float = Field(0.60, gt=0.0)
+    max_repeated_reads: int = Field(3, ge=1)
+    read_nudge_threshold: int = Field(2, ge=1)
+    max_failed_bash_commands: int = Field(3, ge=1)
+    max_no_progress_turns: int = Field(3, ge=1)
+    max_diagnostic_turns_after_failure: int = Field(4, ge=1)
 
 
 @dataclass
@@ -89,19 +99,86 @@ class AgenticLoop:
             self.bash_tool.stop_all_jobs()
 
     @staticmethod
+    def _call_signature(tool_name: str, arguments: dict[str, Any]) -> str:
+        normalized = {key: value for key, value in arguments.items() if key != "force_refresh"}
+        return f"{tool_name}:{json.dumps(normalized, sort_keys=True, separators=(',', ':'), default=str)}"
+
+    @staticmethod
+    def _format_tool_diagnostic(result: ToolResult) -> str:
+        parts: list[str] = []
+        if result.error_code:
+            parts.append(result.error_code)
+        if result.error_message:
+            parts.append(result.error_message)
+        output = result.output
+        if isinstance(output, dict):
+            stream_texts = [output.get(stream) for stream in ("stdout", "stderr")]
+            for stream, text in zip(("stdout", "stderr"), stream_texts):
+                if text:
+                    parts.append(f"{stream}:\n{text}")
+            if not any(stream_texts) and output:
+                parts.append(json.dumps(output, ensure_ascii=False, default=str))
+        elif output:
+            parts.append(str(output))
+        return "\n".join(parts).strip()
+
+    @classmethod
+    def _format_bash_failure(cls, command: str, result: ToolResult) -> str:
+        diagnostic = cls._format_tool_diagnostic(result)
+        return f"Bash command `{command}` failed:\n{diagnostic or 'No diagnostic output.'}"
+
+    def _no_progress_result(
+        self,
+        reason: str,
+        detail: str,
+        turns: int,
+        total_tokens: int,
+        total_cost: float,
+        messages: list[dict[str, Any]],
+        touched_files: list[str],
+        turn_span: Optional[TraceSpan] = None,
+        diagnostic: str = "",
+    ) -> LoopRunResult:
+        if turn_span is not None:
+            turn_span.status = "ERROR"
+            turn_span.error_message = reason
+        base = f"Stopped: {reason}"
+        if detail:
+            base = f"{base}\n{detail}"
+        return LoopRunResult(
+            status="limit_reached",
+            final_message=self._format_handoff_message(
+                base,
+                turns,
+                total_tokens,
+                touched_files,
+                diagnostic=diagnostic,
+            ),
+            turns_used=turns,
+            total_tokens=total_tokens,
+            total_cost_usd=total_cost,
+            stop_reason=NO_PROGRESS_STOP_REASON,
+            messages=messages,
+            touched_files=touched_files,
+        )
+
+    @staticmethod
     def _format_handoff_message(
         base_reason: str,
         turns: int,
         total_tokens: int,
         touched_files: list[str],
+        diagnostic: str = "",
     ) -> str:
         files_summary = ", ".join(touched_files) if touched_files else "none"
-        return (
-            f"{base_reason}\n"
+        handoff = (
             f"Handoff summary: {turns} turn(s), {total_tokens} tokens used. "
             f"Modified files: {files_summary}. "
             "Use --resume <session_id> to continue from this checkpoint."
         )
+        if diagnostic:
+            return f"{base_reason}\nLast error output:\n{diagnostic}\n{handoff}"
+        return f"{base_reason}\n{handoff}"
 
     def _finish_with_stop_hook(self, result: LoopRunResult, user_goal: str) -> LoopRunResult:
         if self.hook_runner is None or not self.lifecycle_hooks:
@@ -190,6 +267,15 @@ class AgenticLoop:
         total_tokens = 0
         total_cost = 0.0
         touched_files: list[str] = []
+        repeated_reads: dict[str, int] = {}
+        read_targets: dict[str, str] = {}
+        nudged_reads: set[str] = set()
+        failed_bash_streak = 0
+        last_failed_bash: Optional[tuple[str, ToolResult]] = None
+        failure_context_active = False
+        diagnostic_turns_after_failure = 0
+        no_progress_turns = 0
+        last_failure_detail = ""
 
         while turns < self.limits.max_turns:
             if cancel_event and cancel_event.is_set():
@@ -215,7 +301,13 @@ class AgenticLoop:
                         turn_span.error_message = str(err)
                     return LoopRunResult(
                         status="limit_reached",
-                        final_message=f"Stopped: {err}",
+                        final_message=self._format_handoff_message(
+                            f"Stopped: {err}",
+                            turns,
+                            total_tokens,
+                            touched_files,
+                            diagnostic=last_failure_detail,
+                        ),
                         turns_used=turns,
                         total_tokens=total_tokens,
                         total_cost_usd=total_cost,
@@ -258,6 +350,7 @@ class AgenticLoop:
                             turns,
                             total_tokens,
                             touched_files,
+                            diagnostic=last_failure_detail,
                         ),
                         turns_used=turns,
                         total_tokens=total_tokens,
@@ -278,6 +371,7 @@ class AgenticLoop:
                             turns,
                             total_tokens,
                             touched_files,
+                            diagnostic=last_failure_detail,
                         ),
                         turns_used=turns,
                         total_tokens=total_tokens,
@@ -343,11 +437,18 @@ class AgenticLoop:
                 if cancel_event and cancel_event.is_set():
                     self._cleanup_on_interrupt()
 
+                workspace_changes: list[str] = []
                 if self.bash_tool is not None:
-                    for changed_path in self.bash_tool.take_workspace_changes():
+                    workspace_changes = self.bash_tool.take_workspace_changes()
+                    for changed_path in workspace_changes:
                         if changed_path not in touched_files:
                             touched_files.append(changed_path)
 
+                turn_progress = bool(workspace_changes)
+                mutation_occurred = False
+                bash_failed_this_turn = False
+                bash_succeeded_this_turn = False
+                non_diagnostic_progress = False
                 for tc in response.tool_calls:
                     res = results[tc.call_id]
                     if self.transcript is not None:
@@ -362,11 +463,49 @@ class AgenticLoop:
                             "parent_span_id": turn_span.span_id if turn_span is not None else None,
                         })
                     if res.ok and tc.tool_name in MUTATING_FILE_TOOLS:
+                        mutation_occurred = True
                         path_arg = tc.arguments.get("path")
                         if isinstance(path_arg, str) and path_arg and path_arg not in touched_files:
                             touched_files.append(path_arg)
+
+                    if tc.tool_name in READ_TOOLS:
+                        signature = self._call_signature(tc.tool_name, tc.arguments)
+                        repeated_reads[signature] = repeated_reads.get(signature, 0) + 1
+                        target = tc.arguments.get("path") or tc.arguments.get("artifact_id") or signature
+                        read_targets[signature] = str(target)
+
+                    if tc.tool_name == "Bash":
+                        command = str(tc.arguments.get("command", ""))
+                        if res.ok:
+                            bash_succeeded_this_turn = True
+                            failed_bash_streak = 0
+                            if last_failed_bash is not None and command == last_failed_bash[0]:
+                                last_failed_bash = None
+                                last_failure_detail = ""
+                        else:
+                            bash_failed_this_turn = True
+                            failed_bash_streak += 1
+                            last_failed_bash = (command, res)
+
+                    if res.ok:
+                        turn_progress = True
+                        if tc.tool_name not in DIAGNOSTIC_TOOLS:
+                            non_diagnostic_progress = True
+                    else:
+                        diagnostic = self._format_tool_diagnostic(res)
+                        if tc.tool_name == "Bash":
+                            command = str(tc.arguments.get("command", ""))
+                            last_failure_detail = self._format_bash_failure(command, res)
+                        else:
+                            last_failure_detail = (
+                                f"{tc.tool_name} failed:\n{diagnostic or 'No diagnostic output.'}"
+                            )
+
                     raw_content = res.model_dump_json()
-                    if self.output_store is not None and tc.tool_name != "ReadArtifact":
+                    is_artifact_read = tc.tool_name == "ReadArtifact" or (
+                        tc.tool_name == "Read" and bool(tc.arguments.get("artifact_id"))
+                    )
+                    if self.output_store is not None and not is_artifact_read:
                         content_for_llm, _ = self.output_store.process_output(raw_content)
                     else:
                         content_for_llm = raw_content
@@ -379,8 +518,143 @@ class AgenticLoop:
                         }
                     )
 
+                if mutation_occurred:
+                    repeated_reads.clear()
+                    read_targets.clear()
+                    nudged_reads.clear()
+                    failed_bash_streak = 0
+                    last_failed_bash = None
+                    failure_context_active = False
+                    diagnostic_turns_after_failure = 0
+                    turn_progress = True
+                elif bash_failed_this_turn:
+                    failure_context_active = True
+                    diagnostic_turns_after_failure = 0
+                elif workspace_changes or bash_succeeded_this_turn:
+                    repeated_reads.clear()
+                    read_targets.clear()
+                    nudged_reads.clear()
+                    failed_bash_streak = 0
+                    last_failed_bash = None
+                    failure_context_active = False
+                    diagnostic_turns_after_failure = 0
+                    turn_progress = True
+                elif failure_context_active:
+                    if non_diagnostic_progress:
+                        diagnostic_turns_after_failure = 0
+                    else:
+                        diagnostic_turns_after_failure += 1
+
                 if self.checkpoint_callback is not None:
                     self.checkpoint_callback(messages, touched_files)
+
+                read_nudge = next(
+                    (
+                        (signature, count)
+                        for signature, count in repeated_reads.items()
+                        if count >= self.limits.read_nudge_threshold
+                        and signature not in nudged_reads
+                        and count < self.limits.max_repeated_reads
+                    ),
+                    None,
+                )
+                if read_nudge is not None:
+                    signature, count = read_nudge
+                    nudged_reads.add(signature)
+                    target = read_targets.get(signature, signature)
+                    messages.append({
+                        "role": "system",
+                        "content": (
+                            f"FORGE loop guidance: '{target}' has been read {count} times without an edit. "
+                            "Reuse prior output or inspect only a new offset/limit range, then apply a "
+                            "targeted Edit/Write or summarize findings and progress. Do not repeat the same full read."
+                        ),
+                    })
+
+                repeated_read = next(
+                    (
+                        (signature, count)
+                        for signature, count in repeated_reads.items()
+                        if count >= self.limits.max_repeated_reads
+                    ),
+                    None,
+                )
+                if repeated_read is not None:
+                    signature, count = repeated_read
+                    target = read_targets.get(signature, signature)
+                    diagnostic = last_failure_detail
+                    if failure_context_active and last_failed_bash is not None:
+                        diagnostic = self._format_bash_failure(*last_failed_bash)
+                    return self._no_progress_result(
+                        f"no progress after {count} identical read calls for '{target}'.",
+                        "The same file or artifact was read repeatedly without a code change. "
+                        "Reuse the earlier output or inspect a different line range.",
+                        turns,
+                        total_tokens,
+                        total_cost,
+                        messages,
+                        touched_files,
+                        turn_span,
+                        diagnostic=diagnostic,
+                    )
+
+                if (
+                    failed_bash_streak >= self.limits.max_failed_bash_commands
+                    and last_failed_bash is not None
+                ):
+                    command, failure = last_failed_bash
+                    return self._no_progress_result(
+                        f"no progress after {failed_bash_streak} failed shell command(s) "
+                        "without a successful command or code change.",
+                        "",
+                        turns,
+                        total_tokens,
+                        total_cost,
+                        messages,
+                        touched_files,
+                        turn_span,
+                        diagnostic=self._format_bash_failure(command, failure),
+                    )
+
+                if (
+                    failure_context_active
+                    and last_failed_bash is not None
+                    and diagnostic_turns_after_failure >= self.limits.max_diagnostic_turns_after_failure
+                ):
+                    command, failure = last_failed_bash
+                    return self._no_progress_result(
+                        f"no progress after {diagnostic_turns_after_failure} read/diagnostic turn(s) "
+                        "following a failed shell command without an edit or successful command.",
+                        "",
+                        turns,
+                        total_tokens,
+                        total_cost,
+                        messages,
+                        touched_files,
+                        turn_span,
+                        diagnostic=self._format_bash_failure(command, failure),
+                    )
+
+                if turn_progress:
+                    no_progress_turns = 0
+                else:
+                    no_progress_turns += 1
+
+                if no_progress_turns >= self.limits.max_no_progress_turns:
+                    diagnostic = last_failure_detail
+                    if failure_context_active and last_failed_bash is not None:
+                        diagnostic = self._format_bash_failure(*last_failed_bash)
+                    return self._no_progress_result(
+                        f"no progress after {no_progress_turns} turn(s) without new information or changes.",
+                        "",
+                        turns,
+                        total_tokens,
+                        total_cost,
+                        messages,
+                        touched_files,
+                        turn_span,
+                        diagnostic=diagnostic,
+                    )
 
         return LoopRunResult(
             status="limit_reached",
@@ -389,6 +663,7 @@ class AgenticLoop:
                 turns,
                 total_tokens,
                 touched_files,
+                diagnostic=last_failure_detail,
             ),
             turns_used=turns,
             total_tokens=total_tokens,

@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from forge.tools.base import ToolResult
 
@@ -120,6 +120,10 @@ class ReadArtifactInput(BaseModel):
         pattern=r"^[A-Za-z0-9_-]{1,128}$",
         description="Artifact identifier from a truncated tool output; an accidental .txt suffix is accepted.",
     )
+    start_line: Optional[int] = Field(None, ge=1, description="1-based start line (inclusive); alternative to offset.")
+    end_line: Optional[int] = Field(None, ge=1, description="1-based end line (inclusive); alternative to limit.")
+    offset: Optional[int] = Field(None, ge=0, description="Zero-based line offset for a targeted read.")
+    limit: Optional[int] = Field(None, ge=1, description="Maximum lines to return from offset or start_line.")
     force_refresh: bool = Field(False, description="Return the full artifact again instead of a cached repeat-read notice.")
 
     @field_validator("artifact_id", mode="before")
@@ -127,13 +131,31 @@ class ReadArtifactInput(BaseModel):
     def _normalize_artifact_id(cls, value: Any) -> Any:
         return normalize_artifact_id(value)
 
+    @model_validator(mode="after")
+    def _validate_line_range(self) -> "ReadArtifactInput":
+        if self.offset is not None:
+            offset_line = self.offset + 1
+            if self.start_line is not None and self.start_line != offset_line:
+                raise ValueError("offset conflicts with start_line; use either one or make both select the same line.")
+        if self.limit is not None:
+            start = self.start_line or ((self.offset + 1) if self.offset is not None else 1)
+            limited_end = start + self.limit - 1
+            if self.end_line is not None and self.end_line != limited_end:
+                raise ValueError("limit conflicts with end_line; use either one or make both select the same range.")
+        start = self.start_line or ((self.offset + 1) if self.offset is not None else None)
+        if start is not None and self.end_line is not None and self.end_line < start:
+            raise ValueError("end_line must be greater than or equal to start_line.")
+        return self
+
 
 class ArtifactToolSet:
     """Read truncated tool outputs without encouraging repeated full-artifact retrieval."""
 
     def __init__(self, output_store: ToolOutputStore) -> None:
         self.output_store = output_store
-        self._read_cache: dict[str, str] = {}
+        self._read_cache: dict[tuple[str, int, int], str] = {}
+        self._covered_ranges: dict[str, set[tuple[int, int]]] = {}
+        self._artifact_digests: dict[str, str] = {}
         self._read_cache_lock = threading.Lock()
 
     def read(self, params: ReadArtifactInput) -> ToolResult:
@@ -145,32 +167,72 @@ class ArtifactToolSet:
                 error_message=f"Artifact '{params.artifact_id}' was not found.",
                 next_action="Use an artifact_id from a truncated tool output in this session.",
             )
+
+        lines = content.splitlines()
+        start_line = params.start_line
+        end_line = params.end_line
+        if params.offset is not None:
+            start_line = params.offset + 1
+        if params.limit is not None:
+            end_line = (start_line or 1) + params.limit - 1
+        start = (start_line - 1) if start_line else 0
+        end = end_line if end_line else len(lines)
+        selected = lines[start:end]
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        cache_key = (params.artifact_id, start, end)
+        range_metadata = {
+            "start_line": start + 1,
+            "end_line": min(end, len(lines)),
+            "total_lines": len(lines),
+            "next_offset": end if end < len(lines) else None,
+        }
+
         with self._read_cache_lock:
-            if not params.force_refresh and self._read_cache.get(params.artifact_id) == digest:
+            previous_digest = self._artifact_digests.get(params.artifact_id)
+            covered = self._covered_ranges.get(params.artifact_id, set())
+            exact_cached = self._read_cache.get(cache_key) == digest
+            range_cached = any(
+                covered_start <= start and end <= covered_end
+                for covered_start, covered_end in covered
+            )
+            if not params.force_refresh and previous_digest == digest and (exact_cached or range_cached):
+                ranges = ", ".join(
+                    f"{covered_start + 1}-{covered_end}"
+                    for covered_start, covered_end in sorted(covered)
+                )
                 return ToolResult(
                     ok=True,
                     output={
                         "artifact_id": params.artifact_id,
                         "characters": len(content),
                         "cached": True,
+                        "covered_ranges": ranges,
                         "content": (
                             f"[Cached] Artifact '{params.artifact_id}' is unchanged since last read. "
-                            "Reuse the earlier content or pass force_refresh=true for an intentional full re-read."
+                            f"Previously read lines: {ranges}. Reuse the earlier content or request only "
+                            "another offset/limit range; pass force_refresh=true for an intentional full re-read."
                         ),
+                        **range_metadata,
                     },
                     next_action=(
                         "Do not repeatedly retrieve the same full artifact; reuse prior output or inspect "
                         "only the relevant compiler lines from the original command result."
                     ),
                 )
-            self._read_cache[params.artifact_id] = digest
+            if previous_digest != digest:
+                covered = set()
+            covered.add((start, end))
+            self._covered_ranges[params.artifact_id] = covered
+            self._artifact_digests[params.artifact_id] = digest
+            self._read_cache[cache_key] = digest
+
         return ToolResult(
             ok=True,
             output={
                 "artifact_id": params.artifact_id,
                 "characters": len(content),
-                "content": content,
+                "content": "\n".join(selected),
+                **range_metadata,
             },
         )
 

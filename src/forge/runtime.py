@@ -193,9 +193,20 @@ class ForgeRuntime:
         self.context = ContextEngine(output_store=ToolOutputStore(store_dir=self.workspace_root / ".forge" / "artifacts"))
         self.memory = ForgeMemoryManager(self.repo_root)
         self.code_index = CodeIndex(self.workspace_root)
+        self.artifact_tools = ArtifactToolSet(self.context.output_store)
 
-        self.file_tools = FileToolSet(self.workspace_root, on_change=self.code_index.update_file)
-        self.registry.register("Read", "Read text, images, notebooks, PDF, or DOCX files. Prefer offset/limit for targeted line ranges.", ReadInput, self.file_tools.read, lambda p: p.path)
+        self.file_tools = FileToolSet(
+            self.workspace_root,
+            on_change=self.code_index.update_file,
+            artifact_reader=self.artifact_tools.read,
+        )
+        self.registry.register(
+            "Read",
+            "Read a workspace file or retrieve an offloaded tool output with artifact_id. Prefer offset/limit for targeted line ranges.",
+            ReadInput,
+            self.file_tools.read,
+            lambda p: p.path or p.artifact_id or "",
+        )
         self.registry.register("Write", "Create or replace a text file.", WriteInput, self.file_tools.write, lambda p: p.path)
         self.registry.register("Edit", "Apply one exact text edit.", EditInput, self.file_tools.edit, lambda p: p.path)
         self.registry.register("MultiEdit", "Apply multiple exact text edits atomically.", MultiEditInput, self.file_tools.multi_edit, lambda p: p.path)
@@ -232,7 +243,6 @@ class ForgeRuntime:
             execution_mode=permission_mode if permission_mode != PermissionMode.PLAN else PermissionMode.ASK,
         )
 
-        self.artifact_tools = ArtifactToolSet(self.context.output_store)
         self.registry.register(
             "ReadArtifact",
             "Retrieve a truncated tool output by artifact_id only when its preview is insufficient; prefer targeted source reads.",
