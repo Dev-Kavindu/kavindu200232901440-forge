@@ -1,3 +1,4 @@
+import sys
 from io import StringIO
 from pathlib import Path
 
@@ -5,8 +6,12 @@ from prompt_toolkit import PromptSession
 from rich.console import Console
 
 from forge.cli.tui import ForgeInteractiveTUI
+from forge.memory.forge_md import ForgeMemoryManager
+from forge.orchestrator.loop import LoopRunResult, ModelTurnResponse
+from forge.orchestrator.model_router import ProviderConfig
 from forge.runtime import ForgeRuntime
-from forge.orchestrator.loop import LoopRunResult
+from forge.orchestrator.verifier import VerificationCommand
+from forge.tools.search_tools import TodoItem, TodoWriteInput
 
 
 class FakePromptSession:
@@ -44,6 +49,27 @@ def test_tui_help_cost_clear_and_exit(tmp_path: Path):
     assert "Session Cost" in output.getvalue()
 
 
+def test_clear_preserves_session_checkpoints_and_todos(tmp_path: Path):
+    tui, _, output = make_tui(tmp_path)
+    tui.messages = [{"role": "user", "content": "Earlier request"}]
+    tui.runtime.search_tools.todo_write(
+        TodoWriteInput(
+            todos=[
+                TodoItem(id="task", content="Keep this todo")
+            ]
+        )
+    )
+    tui.runtime._save_loop_checkpoint(tui.messages, [])
+    checkpoint_turn = tui.runtime.checkpoints.current_turn
+
+    tui.clear()
+
+    assert tui.messages == []
+    assert tui.runtime.checkpoints.current_turn == checkpoint_turn
+    assert tui.runtime.search_tools.get_todos()[0].content == "Keep this todo"
+    assert "preserved" in output.getvalue()
+
+
 def test_tui_remember_slash_command(tmp_path: Path):
     tui, console, output = make_tui(tmp_path)
     continue_running, submit = tui.handle_slash_command("/remember Always run pytest")
@@ -53,6 +79,61 @@ def test_tui_remember_slash_command(tmp_path: Path):
     assert memory_file.is_file()
     assert "Always run pytest" in memory_file.read_text(encoding="utf-8")
     assert "Saved memory note" in output.getvalue()
+
+
+def test_tui_remember_supports_global_scope_without_touching_user_home(tmp_path: Path):
+    tui, _, output = make_tui(tmp_path)
+    global_dir = tmp_path / "global-memory"
+    tui.runtime.memory = ForgeMemoryManager(tmp_path, global_dir=global_dir)
+
+    tui.handle_slash_command("/remember --scope global Keep the global context concise")
+    tui.handle_slash_command("/remember --global Also preserve shared conventions")
+
+    memory_file = global_dir / "FORGE.md"
+    assert memory_file.is_file()
+    assert "Keep the global context concise" in memory_file.read_text(encoding="utf-8")
+    assert "Also preserve shared conventions" in memory_file.read_text(encoding="utf-8")
+    assert "Saved memory note" in output.getvalue()
+
+
+def test_tui_remember_supports_subdirectory_scope(tmp_path: Path):
+    tui, _, output = make_tui(tmp_path)
+    tui.runtime.memory = ForgeMemoryManager(
+        tmp_path,
+        global_dir=tmp_path / "global-memory",
+    )
+
+    tui.handle_slash_command(
+        '/remember --scope subdirectory --path "src/components with spaces" '
+        "Keep component tests close to the UI"
+    )
+
+    memory_file = tmp_path / "src" / "components with spaces" / "FORGE.md"
+    assert memory_file.is_file()
+    assert "Keep component tests close to the UI" in memory_file.read_text(encoding="utf-8")
+    assert "Saved memory note" in output.getvalue()
+
+
+def test_tui_remember_rejects_invalid_scope_and_outside_subdirectory(tmp_path: Path):
+    tui, _, output = make_tui(tmp_path)
+    tui.runtime.memory = ForgeMemoryManager(
+        tmp_path,
+        global_dir=tmp_path / "global-memory",
+    )
+
+    for command in (
+        "/remember --scope",
+        "/remember --scope invalid Keep this note",
+        "/remember --scope subdirectory Keep this note",
+        "/remember --scope repo --path src Keep this note",
+        "/remember --scope subdirectory --path ../outside Keep this note",
+    ):
+        tui.handle_slash_command(command)
+
+    assert "Usage: /remember" in output.getvalue()
+    assert "outside the repository" in output.getvalue()
+    assert not (tmp_path / "FORGE.md").exists()
+    assert not (tmp_path.parent / "outside" / "FORGE.md").exists()
 
 
 def test_tui_interactive_approval_yes_no_always(tmp_path: Path):
@@ -238,11 +319,76 @@ def test_tui_rewind_existing_checkpoint(tmp_path: Path):
     tui, console, output = make_tui(tmp_path)
     manager = tui.runtime.checkpoints
     (tmp_path / "app.py").write_text("value = 1\n", encoding="utf-8")
+    manager.save_checkpoint(1, [{"role": "user", "content": "older"}], ["app.py"])
+    (tmp_path / "app.py").write_text("value = 2\n", encoding="utf-8")
     manager.save_checkpoint(2, [{"role": "user", "content": "old"}], ["app.py"])
 
-    tui.rewind("2")
+    tui.handle_slash_command("/rewind 1")
     assert "Rewound" in output.getvalue()
-    assert tui.messages
+    assert tui.messages == [{"role": "user", "content": "older"}]
+    assert manager.current_turn == 1
+    assert manager.available_turns() == [1]
+    assert (tmp_path / "app.py").read_text(encoding="utf-8") == "value = 1\n"
+
+
+def test_tui_rewind_without_argument_steps_back_sequentially(tmp_path: Path):
+    tui, _, output = make_tui(tmp_path)
+    manager = tui.runtime.checkpoints
+    source = tmp_path / "app.py"
+
+    messages = [{"role": "user", "content": "Turn 1"}]
+    source.write_text("version = 1\n", encoding="utf-8")
+    manager.save_checkpoint(1, messages, ["app.py"])
+    source.write_text("version = 2\n", encoding="utf-8")
+    messages = [*messages, {"role": "assistant", "content": "Turn 2"}]
+    manager.save_checkpoint(2, messages, ["app.py"])
+    source.write_text("version = 3\n", encoding="utf-8")
+    messages = [*messages, {"role": "assistant", "content": "Turn 3"}]
+    manager.save_checkpoint(3, messages, ["app.py"])
+
+    tui.handle_slash_command("/rewind")
+    assert manager.current_turn == 2
+    assert tui.messages == [
+        {"role": "user", "content": "Turn 1"},
+        {"role": "assistant", "content": "Turn 2"},
+    ]
+    assert source.read_text(encoding="utf-8") == "version = 2\n"
+    assert manager.available_turns() == [1, 2]
+
+    tui.handle_slash_command("/rewind")
+    assert manager.current_turn == 1
+    assert tui.messages == [{"role": "user", "content": "Turn 1"}]
+    assert source.read_text(encoding="utf-8") == "version = 1\n"
+    assert manager.available_turns() == [1]
+    assert "Rewound to checkpoint turn 2" in output.getvalue()
+    assert "Rewound to checkpoint turn 1" in output.getvalue()
+
+    tui.handle_slash_command("/rewind")
+    tui.handle_slash_command("/rewind select")
+    assert manager.current_turn == 1
+    assert tui.messages == [{"role": "user", "content": "Turn 1"}]
+    assert source.read_text(encoding="utf-8") == "version = 1\n"
+    assert manager.available_turns() == [1]
+    assert output.getvalue().count("No earlier checkpoint is available") == 2
+
+
+def test_tui_rewind_select_chooses_an_earlier_turn(tmp_path: Path):
+    tui, _, _ = make_tui(tmp_path)
+    manager = tui.runtime.checkpoints
+    source = tmp_path / "app.py"
+
+    source.write_text("version = 1\n", encoding="utf-8")
+    manager.save_checkpoint(1, [{"role": "user", "content": "Turn 1"}], ["app.py"])
+    source.write_text("version = 2\n", encoding="utf-8")
+    manager.save_checkpoint(2, [{"role": "user", "content": "Turn 2"}], ["app.py"])
+    tui.prompt = FakePromptSession(["1"])
+
+    tui.handle_slash_command("/rewind select")
+
+    assert manager.current_turn == 1
+    assert tui.messages == [{"role": "user", "content": "Turn 1"}]
+    assert source.read_text(encoding="utf-8") == "version = 1\n"
+    assert manager.available_turns() == [1]
 
 
 def test_tui_main_loop_slash_sequence(tmp_path: Path):
@@ -253,7 +399,7 @@ def test_tui_main_loop_slash_sequence(tmp_path: Path):
     assert tui.run() == 0
     assert "FORGE Commands" in output.getvalue()
     assert "Session Cost" in output.getvalue()
-    assert "Conversation context cleared" in output.getvalue()
+    assert "Conversation Context Cleared" in output.getvalue()
 
 
 def test_main_headless_resume(monkeypatch):
@@ -458,11 +604,48 @@ def test_tui_model_list_labels_free_tier(tmp_path: Path, monkeypatch):
     assert "[free-tier]" in rendered
 
 
+def test_tui_runs_self_verification_after_completed_prompt(tmp_path: Path):
+    runtime = ForgeRuntime(
+        workspace_root=tmp_path,
+        providers={
+            "mock": ProviderConfig(
+                name="mock",
+                model="mock-1",
+                adapter=lambda messages, schemas: ModelTurnResponse(content="Task complete."),
+            )
+        },
+        auto_verify=True,
+    )
+    runtime.verifier.commands = [
+        VerificationCommand(
+            stage="test",
+            command=f'"{sys.executable}" -c "print(\'verified\')"',
+        )
+    ]
+    output = StringIO()
+    console = Console(file=output, force_terminal=False, color_system=None, width=100)
+    tui = ForgeInteractiveTUI(
+        runtime=runtime,
+        console=console,
+        prompt_session=FakePromptSession([]),
+        dry_run=False,
+    )
+    tui._start_interrupt_listener = lambda: None
+    tui._stop_interrupt_listener = lambda: None
+
+    result = tui.run_loop("Check the project")
+
+    assert result.status == "completed"
+    assert runtime.last_verification_report is not None
+    assert runtime.last_verification_report.passed is True
+    assert "SELF-VERIFICATION REPORT: PASSED" in result.final_message
+
+
 def test_tui_login_invalid_choice_empty_key_and_number_save(tmp_path: Path):
     tui, console, output = make_tui(tmp_path)
-    tui.prompt = FakePromptSession(["3"])
+    tui.prompt = FakePromptSession(["4"])
     tui.login()
-    assert "Enter 1 or 2" in output.getvalue()
+    assert "Enter 1, 2, or 3" in output.getvalue()
 
     tui.prompt = FakePromptSession(["1", ""])
     tui.login()

@@ -1,4 +1,6 @@
+import inspect
 import json
+import os
 import threading
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
@@ -15,6 +17,7 @@ MUTATING_FILE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 READ_TOOLS = {"Read", "ReadArtifact"}
 DIAGNOSTIC_TOOLS = READ_TOOLS | {"Glob", "Grep", "SymbolSearch", "BashJobStatus"}
 NO_PROGRESS_STOP_REASON = "NO_PROGRESS"
+READ_RANGE_OVERLAP_THRESHOLD = 0.8
 
 
 class BudgetExceededError(Exception):
@@ -39,6 +42,8 @@ class ModelTurnResponse:
     input_tokens: int = 0
     output_tokens: int = 0
     cost_usd: float = 0.0
+    provider: Optional[str] = None
+    model: Optional[str] = None
 
 
 @dataclass
@@ -58,6 +63,16 @@ ModelCallable = Callable[[list[dict[str, Any]], list[dict[str, Any]]], ModelTurn
 CheckpointCallback = Callable[[list[dict[str, Any]], list[str]], None]
 
 
+@dataclass
+class _RepeatedRead:
+    target_key: str
+    target: str
+    start_line: int
+    end_line: Optional[int]
+    count: int = 1
+    nudged: bool = False
+
+
 class AgenticLoop:
     """Core model -> tool -> observation loop with parallel dispatch, budgets, and safe interrupt (FR-01)."""
 
@@ -74,6 +89,8 @@ class AgenticLoop:
         lifecycle_hooks: bool = True,
         telemetry: Optional[TelemetryTracer] = None,
         transcript: Optional[TranscriptRecorder] = None,
+        session_id: Optional[str] = None,
+        progress_callback: Optional[Callable[[str, dict[str, Any]], None]] = None,
     ) -> None:
         self.model_fn = model_fn
         self.registry = registry
@@ -86,8 +103,22 @@ class AgenticLoop:
         self.lifecycle_hooks = lifecycle_hooks
         self.telemetry = telemetry
         self.transcript = transcript
+        self.session_id = session_id
+        self.progress_callback = progress_callback
         if telemetry is not None:
             self.registry.telemetry = telemetry
+
+    def set_progress_callback(
+        self,
+        callback: Optional[Callable[[str, dict[str, Any]], None]],
+    ) -> Optional[Callable[[str, dict[str, Any]], None]]:
+        previous = self.progress_callback
+        self.progress_callback = callback
+        return previous
+
+    def _emit_progress(self, event_type: str, **data: Any) -> None:
+        if self.progress_callback is not None:
+            self.progress_callback(event_type, data)
 
     def _turn_span(self, turn: int) -> AbstractContextManager[Optional[TraceSpan]]:
         if self.telemetry is None:
@@ -98,10 +129,107 @@ class AgenticLoop:
         if self.bash_tool is not None:
             self.bash_tool.stop_all_jobs()
 
+    def _resume_hint(self, message: str) -> str:
+        if not self.session_id:
+            return message
+        return f"{message}\nResume with `forge --resume {self.session_id}`."
+
+    def _invoke_model(
+        self,
+        messages: list[dict[str, Any]],
+        tool_schemas: list[dict[str, Any]],
+        cancel_event: Optional[threading.Event] = None,
+    ) -> ModelTurnResponse:
+        """Invoke model_fn, passing cancel_event/on_token when supported for mid-stream cancellation."""
+        try:
+            sig = inspect.signature(self.model_fn)
+            params = sig.parameters
+            kwargs: dict[str, Any] = {}
+            if "cancel_event" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                kwargs["cancel_event"] = cancel_event
+            if "on_token" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                kwargs["on_token"] = lambda token: self._emit_progress("token_delta", token=token)
+            if kwargs:
+                return self.model_fn(messages, tool_schemas, **kwargs)
+        except (TypeError, ValueError):
+            pass
+        return self.model_fn(messages, tool_schemas)
+
     @staticmethod
     def _call_signature(tool_name: str, arguments: dict[str, Any]) -> str:
         normalized = {key: value for key, value in arguments.items() if key != "force_refresh"}
         return f"{tool_name}:{json.dumps(normalized, sort_keys=True, separators=(',', ':'), default=str)}"
+
+    @classmethod
+    def _read_target(
+        cls,
+        tool_name: str,
+        arguments: dict[str, Any],
+        result: ToolResult,
+    ) -> tuple[str, str]:
+        output = result.output if isinstance(result.output, dict) else {}
+        artifact_id = output.get("artifact_id") or arguments.get("artifact_id")
+        if artifact_id:
+            target = str(artifact_id)
+            return f"artifact:{target}", target
+
+        path = arguments.get("path") or output.get("path")
+        if isinstance(path, str) and path:
+            normalized_path = path.replace("\\", os.sep).replace("/", os.sep)
+            target_key = os.path.normcase(os.path.normpath(normalized_path))
+            return f"file:{target_key}", path
+
+        signature = cls._call_signature(tool_name, arguments)
+        return f"tool:{signature}", signature
+
+    @staticmethod
+    def _read_range(
+        arguments: dict[str, Any],
+        result: ToolResult,
+    ) -> tuple[int, Optional[int]]:
+        output = result.output if isinstance(result.output, dict) else {}
+        start = output.get("start_line")
+        end = output.get("end_line")
+        if isinstance(start, int) and not isinstance(start, bool) and start >= 1:
+            if not isinstance(end, int) or isinstance(end, bool) or end < start:
+                end = None
+            return start, end
+
+        start = arguments.get("start_line")
+        offset = arguments.get("offset")
+        if not isinstance(start, int) or isinstance(start, bool) or start < 1:
+            if isinstance(offset, int) and not isinstance(offset, bool) and offset >= 0:
+                start = offset + 1
+            else:
+                start = 1
+        end = arguments.get("end_line")
+        if not isinstance(end, int) or isinstance(end, bool) or end < start:
+            limit = arguments.get("limit")
+            end = start + limit - 1 if isinstance(limit, int) and not isinstance(limit, bool) and limit >= 1 else None
+        return start, end
+
+    @staticmethod
+    def _near_identical_ranges(
+        first: tuple[int, Optional[int]],
+        second: tuple[int, Optional[int]],
+    ) -> bool:
+        if first == second:
+            return True
+        start_a, end_a = first
+        start_b, end_b = second
+        if end_a is None or end_b is None:
+            return False
+        length_a = end_a - start_a + 1
+        length_b = end_b - start_b + 1
+        overlap = min(end_a, end_b) - max(start_a, start_b) + 1
+        return (
+            overlap > 0
+            and overlap / max(length_a, length_b) >= READ_RANGE_OVERLAP_THRESHOLD
+        )
 
     @staticmethod
     def _format_tool_diagnostic(result: ToolResult) -> str:
@@ -153,6 +281,7 @@ class AgenticLoop:
                 total_tokens,
                 touched_files,
                 diagnostic=diagnostic,
+                session_id=self.session_id,
             ),
             turns_used=turns,
             total_tokens=total_tokens,
@@ -169,12 +298,18 @@ class AgenticLoop:
         total_tokens: int,
         touched_files: list[str],
         diagnostic: str = "",
+        session_id: Optional[str] = None,
     ) -> str:
         files_summary = ", ".join(touched_files) if touched_files else "none"
+        resume_command = (
+            f"Use --resume {session_id} to continue from this checkpoint."
+            if session_id
+            else "Use --resume <session_id> to continue from this checkpoint."
+        )
         handoff = (
             f"Handoff summary: {turns} turn(s), {total_tokens} tokens used. "
             f"Modified files: {files_summary}. "
-            "Use --resume <session_id> to continue from this checkpoint."
+            f"{resume_command}"
         )
         if diagnostic:
             return f"{base_reason}\nLast error output:\n{diagnostic}\n{handoff}"
@@ -267,9 +402,7 @@ class AgenticLoop:
         total_tokens = 0
         total_cost = 0.0
         touched_files: list[str] = []
-        repeated_reads: dict[str, int] = {}
-        read_targets: dict[str, str] = {}
-        nudged_reads: set[str] = set()
+        repeated_reads: list[_RepeatedRead] = []
         failed_bash_streak = 0
         last_failed_bash: Optional[tuple[str, ToolResult]] = None
         failure_context_active = False
@@ -282,7 +415,7 @@ class AgenticLoop:
                 self._cleanup_on_interrupt()
                 return LoopRunResult(
                     status="interrupted",
-                    final_message="Execution interrupted by user.",
+                    final_message=self._resume_hint("Execution interrupted by user."),
                     turns_used=turns,
                     total_tokens=total_tokens,
                     total_cost_usd=total_cost,
@@ -292,10 +425,17 @@ class AgenticLoop:
                 )
 
             turns += 1
+            self._emit_progress("turn_start", turn=turns)
             with self._turn_span(turns) as turn_span:
                 try:
-                    response = self.model_fn(messages, tool_schemas)
+                    response = self._invoke_model(messages, tool_schemas, cancel_event=cancel_event)
                 except BudgetExceededError as err:
+                    self._emit_progress(
+                        "turn_end",
+                        turn=turns,
+                        status="limit_reached",
+                        error_code="BUDGET_EXCEEDED",
+                    )
                     if turn_span is not None:
                         turn_span.status = "ERROR"
                         turn_span.error_message = str(err)
@@ -307,6 +447,7 @@ class AgenticLoop:
                             total_tokens,
                             touched_files,
                             diagnostic=last_failure_detail,
+                            session_id=self.session_id,
                         ),
                         turns_used=turns,
                         total_tokens=total_tokens,
@@ -316,12 +457,41 @@ class AgenticLoop:
                         touched_files=touched_files,
                     )
                 except Exception as err:
+                    if type(err).__name__ == "StreamInterruptedError" or (
+                        cancel_event is not None and cancel_event.is_set()
+                    ):
+                        self._cleanup_on_interrupt()
+                        self._emit_progress(
+                            "turn_end",
+                            turn=turns,
+                            status="interrupted",
+                            error_code="USER_INTERRUPT",
+                        )
+                        if turn_span is not None:
+                            turn_span.status = "ERROR"
+                            turn_span.error_message = "Execution interrupted mid-stream by user."
+                        return LoopRunResult(
+                            status="interrupted",
+                            final_message=self._resume_hint("Execution interrupted mid-stream by user."),
+                            turns_used=turns,
+                            total_tokens=total_tokens,
+                            total_cost_usd=total_cost,
+                            stop_reason="USER_INTERRUPT",
+                            messages=messages,
+                            touched_files=touched_files,
+                        )
+                    self._emit_progress(
+                        "turn_end",
+                        turn=turns,
+                        status="error",
+                        error_code=type(err).__name__,
+                    )
                     if turn_span is not None:
                         turn_span.status = "ERROR"
                         turn_span.error_message = str(err)
                     return LoopRunResult(
                         status="runtime_error",
-                        final_message=f"Model/runtime error: {err}",
+                        final_message=self._resume_hint(f"Model/runtime error: {err}"),
                         turns_used=turns,
                         total_tokens=total_tokens,
                         total_cost_usd=total_cost,
@@ -333,13 +503,38 @@ class AgenticLoop:
                 total_tokens += response.input_tokens + response.output_tokens
                 total_cost += response.cost_usd
                 if turn_span is not None:
-                    turn_span.attributes.update({
+                    turn_span_attributes: dict[str, Any] = {
                         "input_tokens": response.input_tokens,
                         "output_tokens": response.output_tokens,
                         "cost_usd": response.cost_usd,
-                    })
+                    }
+                    if response.provider is not None:
+                        turn_span_attributes["provider"] = response.provider
+                    if response.model is not None:
+                        turn_span_attributes["model"] = response.model
+                    turn_span.attributes.update(turn_span_attributes)
+
+                turn_event: dict[str, Any] = {
+                    "turn": turns,
+                    "status": "completed",
+                    "input_tokens": response.input_tokens,
+                    "output_tokens": response.output_tokens,
+                    "tool_call_count": len(response.tool_calls),
+                }
+                if response.provider is not None:
+                    turn_event["provider"] = response.provider
+                if response.model is not None:
+                    turn_event["model"] = response.model
 
                 if total_tokens > self.limits.max_tokens:
+                    self._emit_progress(
+                        "turn_end",
+                        **{
+                            **turn_event,
+                            "status": "limit_reached",
+                            "stop_reason": "MAX_TOKENS_EXCEEDED",
+                        },
+                    )
                     if turn_span is not None:
                         turn_span.status = "ERROR"
                         turn_span.error_message = "Token budget exceeded."
@@ -351,6 +546,7 @@ class AgenticLoop:
                             total_tokens,
                             touched_files,
                             diagnostic=last_failure_detail,
+                            session_id=self.session_id,
                         ),
                         turns_used=turns,
                         total_tokens=total_tokens,
@@ -361,6 +557,14 @@ class AgenticLoop:
                     )
 
                 if total_cost > self.limits.max_cost_usd:
+                    self._emit_progress(
+                        "turn_end",
+                        **{
+                            **turn_event,
+                            "status": "limit_reached",
+                            "stop_reason": "MAX_COST_EXCEEDED",
+                        },
+                    )
                     if turn_span is not None:
                         turn_span.status = "ERROR"
                         turn_span.error_message = "Dollar budget exceeded."
@@ -372,6 +576,7 @@ class AgenticLoop:
                             total_tokens,
                             touched_files,
                             diagnostic=last_failure_detail,
+                            session_id=self.session_id,
                         ),
                         turns_used=turns,
                         total_tokens=total_tokens,
@@ -381,6 +586,7 @@ class AgenticLoop:
                         touched_files=touched_files,
                     )
 
+                self._emit_progress("turn_end", **turn_event)
                 messages.append(
                     {
                         "role": "assistant",
@@ -410,13 +616,23 @@ class AgenticLoop:
                     self._cleanup_on_interrupt()
                     return LoopRunResult(
                         status="interrupted",
-                        final_message="Execution interrupted before tool dispatch.",
+                        final_message=self._resume_hint(
+                            "Execution interrupted before tool dispatch."
+                        ),
                         turns_used=turns,
                         total_tokens=total_tokens,
                         total_cost_usd=total_cost,
                         stop_reason="USER_INTERRUPT",
                         messages=messages,
                         touched_files=touched_files,
+                    )
+
+                for tool_call in response.tool_calls:
+                    self._emit_progress(
+                        "tool_start",
+                        turn=turns,
+                        call_id=tool_call.call_id,
+                        tool_name=tool_call.tool_name,
                     )
 
                 # Execute all tool calls in this turn in parallel
@@ -436,6 +652,19 @@ class AgenticLoop:
 
                 if cancel_event and cancel_event.is_set():
                     self._cleanup_on_interrupt()
+
+                for tool_call in response.tool_calls:
+                    tool_result = results[tool_call.call_id]
+                    tool_event: dict[str, Any] = {
+                        "turn": turns,
+                        "call_id": tool_call.call_id,
+                        "tool_name": tool_call.tool_name,
+                        "status": "completed" if tool_result.ok else "failed",
+                        "ok": tool_result.ok,
+                    }
+                    if tool_result.error_code:
+                        tool_event["error_code"] = tool_result.error_code
+                    self._emit_progress("tool_end", **tool_event)
 
                 workspace_changes: list[str] = []
                 if self.bash_tool is not None:
@@ -469,10 +698,35 @@ class AgenticLoop:
                             touched_files.append(path_arg)
 
                     if tc.tool_name in READ_TOOLS:
-                        signature = self._call_signature(tc.tool_name, tc.arguments)
-                        repeated_reads[signature] = repeated_reads.get(signature, 0) + 1
-                        target = tc.arguments.get("path") or tc.arguments.get("artifact_id") or signature
-                        read_targets[signature] = str(target)
+                        target_key, target = self._read_target(tc.tool_name, tc.arguments, res)
+                        read_range = self._read_range(tc.arguments, res)
+                        output = res.output if isinstance(res.output, dict) else {}
+                        cached_read = output.get("cached") is True
+                        repeated_read = next(
+                            (
+                                read for read in repeated_reads
+                                if read.target_key == target_key
+                                and (
+                                    cached_read
+                                    or self._near_identical_ranges(
+                                        (read.start_line, read.end_line),
+                                        read_range,
+                                    )
+                                )
+                            ),
+                            None,
+                        )
+                        if repeated_read is None:
+                            repeated_reads.append(
+                                _RepeatedRead(
+                                    target_key=target_key,
+                                    target=target,
+                                    start_line=read_range[0],
+                                    end_line=read_range[1],
+                                )
+                            )
+                        else:
+                            repeated_read.count += 1
 
                     if tc.tool_name == "Bash":
                         command = str(tc.arguments.get("command", ""))
@@ -518,10 +772,9 @@ class AgenticLoop:
                         }
                     )
 
-                if mutation_occurred:
+                if mutation_occurred or workspace_changes:
                     repeated_reads.clear()
-                    read_targets.clear()
-                    nudged_reads.clear()
+                if mutation_occurred:
                     failed_bash_streak = 0
                     last_failed_bash = None
                     failure_context_active = False
@@ -531,9 +784,6 @@ class AgenticLoop:
                     failure_context_active = True
                     diagnostic_turns_after_failure = 0
                 elif workspace_changes or bash_succeeded_this_turn:
-                    repeated_reads.clear()
-                    read_targets.clear()
-                    nudged_reads.clear()
                     failed_bash_streak = 0
                     last_failed_bash = None
                     failure_context_active = False
@@ -550,45 +800,43 @@ class AgenticLoop:
 
                 read_nudge = next(
                     (
-                        (signature, count)
-                        for signature, count in repeated_reads.items()
-                        if count >= self.limits.read_nudge_threshold
-                        and signature not in nudged_reads
-                        and count < self.limits.max_repeated_reads
+                        read
+                        for read in repeated_reads
+                        if read.count >= self.limits.read_nudge_threshold
+                        and not read.nudged
+                        and read.count < self.limits.max_repeated_reads
                     ),
                     None,
                 )
                 if read_nudge is not None:
-                    signature, count = read_nudge
-                    nudged_reads.add(signature)
-                    target = read_targets.get(signature, signature)
+                    read_nudge.nudged = True
                     messages.append({
                         "role": "system",
                         "content": (
-                            f"FORGE loop guidance: '{target}' has been read {count} times without an edit. "
-                            "Reuse prior output or inspect only a new offset/limit range, then apply a "
-                            "targeted Edit/Write or summarize findings and progress. Do not repeat the same full read."
+                            f"FORGE loop guidance: '{read_nudge.target}' has been read "
+                            f"{read_nudge.count} times without a workspace edit. Reuse prior output "
+                            "or inspect a non-overlapping range, then apply a targeted Edit/Write or "
+                            "summarize findings and progress. Do not repeat the same or substantially "
+                            "overlapping read."
                         ),
                     })
 
                 repeated_read = next(
                     (
-                        (signature, count)
-                        for signature, count in repeated_reads.items()
-                        if count >= self.limits.max_repeated_reads
+                        read for read in repeated_reads
+                        if read.count >= self.limits.max_repeated_reads
                     ),
                     None,
                 )
                 if repeated_read is not None:
-                    signature, count = repeated_read
-                    target = read_targets.get(signature, signature)
                     diagnostic = last_failure_detail
                     if failure_context_active and last_failed_bash is not None:
                         diagnostic = self._format_bash_failure(*last_failed_bash)
                     return self._no_progress_result(
-                        f"no progress after {count} identical read calls for '{target}'.",
-                        "The same file or artifact was read repeatedly without a code change. "
-                        "Reuse the earlier output or inspect a different line range.",
+                        f"no progress after {repeated_read.count} repeated reads of "
+                        f"'{repeated_read.target}'.",
+                        "The same or substantially overlapping file/artifact range was read repeatedly "
+                        "without a workspace edit. Reuse prior output or inspect a non-overlapping range.",
                         turns,
                         total_tokens,
                         total_cost,
@@ -664,6 +912,7 @@ class AgenticLoop:
                 total_tokens,
                 touched_files,
                 diagnostic=last_failure_detail,
+                session_id=self.session_id,
             ),
             turns_used=turns,
             total_tokens=total_tokens,

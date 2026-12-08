@@ -188,24 +188,36 @@ def test_loop_checkpoints_bash_mutations_for_rewind_and_resume(tmp_path: Path):
     assert set(turn_two["files"]) == {"created.txt", "deleted.txt", "modified.txt"}
     assert turn_two["files"]["deleted.txt"] is None
 
-    manager.rewind(1)
-    assert modified.read_text(encoding="utf-8") == "one"
-    assert deleted.read_text(encoding="utf-8") == "delete me"
-    assert not created.exists()
-
     manager.rewind(2)
     assert modified.read_text(encoding="utf-8") == "two"
     assert created.read_text(encoding="utf-8") == "created"
     assert not deleted.exists()
 
-    modified.write_text("uncheckpointed", encoding="utf-8")
-    created.write_text("uncheckpointed", encoding="utf-8")
+    manager.rewind(1)
+    assert modified.read_text(encoding="utf-8") == "one"
+    assert deleted.read_text(encoding="utf-8") == "delete me"
+    assert not created.exists()
+    assert manager.available_turns() == [1]
+
+    modified.write_text("continued", encoding="utf-8")
+    continued = tmp_path / "continued.txt"
+    continued.write_text("new branch", encoding="utf-8")
+    continuation_messages = [{"role": "assistant", "content": "Continued from turn 1"}]
+    manager.save_checkpoint(
+        manager.current_turn + 1,
+        continuation_messages,
+        ["modified.txt", "deleted.txt", "continued.txt"],
+    )
+
+    assert manager.available_turns() == [1, 2]
     resumed, state = CheckpointManager.resume(tmp_path, session_id="bash-checkpoints")
     assert state.current_turn == 2
-    assert state.tracked_files == ["created.txt", "deleted.txt", "modified.txt"]
-    assert modified.read_text(encoding="utf-8") == "two"
-    assert created.read_text(encoding="utf-8") == "created"
-    assert not deleted.exists()
+    assert state.messages == continuation_messages
+    assert state.tracked_files == ["continued.txt", "deleted.txt", "modified.txt"]
+    assert modified.read_text(encoding="utf-8") == "continued"
+    assert continued.read_text(encoding="utf-8") == "new branch"
+    assert deleted.read_text(encoding="utf-8") == "delete me"
+    assert not created.exists()
     assert resumed.current_turn == 2
 
 

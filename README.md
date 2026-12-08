@@ -4,9 +4,9 @@
 
 FORGE is an autonomous, multi-agent software-engineering platform implemented in Python. It combines an explicit eight-layer runtime with typed tools, policy-controlled execution, context engineering, memory, Git worktrees, recovery, verification, MCP integration, model routing, and local observability.
 
-The current Phase 5 implementation contains **20 built-in tools**, six shipped subagent roles, a real CrewAI Flow/Crew backbone path, and an offline regression baseline of **465 passed, 0 failed, 2 skipped**.
+The current implementation contains **20 built-in tools**, six shipped subagent roles, a real CrewAI Flow/Crew backbone path, and an offline regression baseline of **737 passed, 0 failed, 4 skipped** with **86.24% line coverage**.
 
-Run commands from the `forge/` repository root unless stated otherwise. The root `Report.md` contains the exhaustive module, requirement, weakness, and evidence analysis.
+Run commands from the `forge/` repository root unless stated otherwise. The workspace-root [report.md](report.md) contains the exhaustive requirement, gap, deliverable, and evidence analysis.
 
 ---
 
@@ -14,13 +14,12 @@ Run commands from the `forge/` repository root unless stated otherwise. The root
 
 | Metric | Verified result | Scope |
 |---|---:|---|
-| Tests collected | **467** | Complete offline suite |
-| Tests passed | **465** | Current repository |
+| Tests collected | **741** | Complete offline suite |
+| Tests passed | **737** | Current repository |
 | Tests failed | **0** | Current repository |
-| Tests skipped | **2** | Windows symlink-permission skips in `tests/test_phase5_checkpoints.py` |
-| Statement coverage | **87%** | ≥85% quality gate passed |
-| Statements measured | **6,773** | 873 missed |
-| Targeted mutation score | **63.41%** | ≥60% gate; four configured target modules |
+| Tests skipped | **4** | Platform/optional-condition skips |
+| Line coverage | **86.24%** | ≥85% quality gate passed |
+| Targeted mutation score | **61.96%** | ≥60% gate; four configured target modules |
 | Red-team attacks | **40/40 blocked, 0 breaches** | Defined local corpus, not the hidden suite |
 | Chaos scenarios | **5/5 passing** | Fixture/fault-injection and real process/Git tests |
 | Cassette/benchmark harness | **28/28 passing** | Offline deterministic harness evidence |
@@ -29,7 +28,7 @@ Run commands from the `forge/` repository root unless stated otherwise. The root
 
 The benchmark fixtures score **33/50 (66%)** on the synthetic NDV-Bench fixture and **20/50 (40%)** on the synthetic SWE-bench Verified fixture. They validate the runner, scorer, accounting, and gate logic. They are **not official benchmark results**.
 
-The two skipped tests are `test_workspace_scan_skips_symlink_escapes` and `test_checkpoint_refuses_tracked_path_replaced_by_outside_symlink`. They skip only when Windows does not permit symlink creation.
+Skipped tests are platform- or optional-condition-dependent; see pytest's skip reasons when reproducing the run.
 
 ---
 
@@ -73,20 +72,23 @@ POSIX shell:
 cp .env.example .env
 ```
 
-Set one or both provider keys in `.env`:
+Credentials resolve in this order: process environment, workspace `.env`, then the user-wide credential store. Configure one or more provider keys in `.env` if you choose that approach:
 
 ```dotenv
 OPENAI_API_KEY=your-openai-api-key
 OPENAI_MODEL=gpt-6.2-sol
 
 GEMINI_API_KEY=your-gemini-api-key
-GEMINI_MODEL=gemini-3.8-flash
+GEMINI_MODEL=gemini-3.5-flash-lite
+
+NVIDIA_API_KEY=your-nvidia-nim-api-key
+NVIDIA_MODEL=qwen/qwen3-coder-480b-a35b-instruct
 
 FORGE_FREE_TIER_PACING=1
 FORGE_MIN_REQUEST_INTERVAL_SEC=4.0
 ```
 
-Never commit real credentials. FORGE also resolves keys from the process environment and its global configuration store, and supports first-run setup:
+Never commit real credentials or print them in logs. `/login` and `uv run forge --setup` store credentials in the OS credential manager when available. On Windows, DPAPI-protected current-user encryption is the fallback; POSIX global config files are atomically written with mode `0600`. If no secure OS store is available, FORGE fails closed for global credential storage and directs you to environment/workspace `.env` configuration. Workspace `.env` remains a plaintext file and must be protected by the user.
 
 ```bash
 uv run forge --setup
@@ -144,7 +146,7 @@ By default, unattended ASK policies do not receive interactive approval. Use `--
 uv run forge -p "Run the approved maintenance task" --allow-headless-approval
 ```
 
-`stream-json` emits structured session/result/error records. It is not live provider-token streaming and does not currently emit every intermediate tool event.
+`stream-json` emits structured session, turn, tool, and terminal progress records; it is not the provider-token stream. OpenAI-compatible adapters support `stream=True`, and Gemini uses SSE `streamGenerateContent?alt=sse`; `cancel_event` is checked for each token chunk and interruption raises `StreamInterruptedError`.
 
 ### 3.2 Resume
 
@@ -177,8 +179,8 @@ The dashboard displays turns, token use, USD cost, tool calls, subagents, and a 
 | Orchestration | `orchestrator/*` | Agent loop, routing, providers, plans, subagents, verification, CrewAI phases |
 | Tools and MCP | `tools/*`, `mcp/mcp_bridge.py` | Typed tools, parallel dispatch, artifacts, MCP client/server |
 | Policy and security | `policy/*` | Permissions, shell analysis, hooks, redaction |
-| Context engineering | `context/engine.py` | Token accounting, compaction, output truncation, artifacts, cache-prefix metrics |
-| Memory and indexing | `memory/*` | `FORGE.md` hierarchy, incremental index, symbol/reference/lexical search |
+| Context engineering | `context/engine.py` | Provider-aware TokenCounter calibration from usage telemetry, prompt-cache hit-rate tracking (>=60% target), extractive compaction fallback, output truncation, artifacts |
+| Memory and indexing | `memory/*` | `FORGE.md` hierarchy, Tree-sitter symbols/references, deterministic 64-D non-negative whole-token vectors persisted atomically as JSON |
 | Sandbox and worktrees | `sandbox/*` | Local/container/E2B execution, egress/path policy, worktree isolation and merging |
 | State and telemetry | `state/*` | Checkpoints, rewind/resume, transcripts, spans, optional OTel, dashboard |
 
@@ -212,7 +214,7 @@ The default `ForgeRuntime.run()` uses the FORGE-owned loop. `run_with_crewai()` 
 2. Load memory, index, subagents, commands, skills, hooks, and MCP servers.
 3. Register typed tools with JSON Schemas and policy target extractors.
 4. Assemble a stable system prompt and dynamic workspace context.
-5. Route the model request with pacing, cooldown, retry/failover, and budget reservation.
+5. Route the model request with sticky free-tier fallback, thread-safe slot pacing, bounded retries, cooldowns, and budget reservation.
 6. Redact configured and recognized secrets immediately before provider dispatch.
 7. Validate tool arguments, evaluate permissions/hooks, and execute approved tools.
 8. Dispatch independent tools in parallel within bounded concurrency.
@@ -243,7 +245,7 @@ FORGE registers 20 built-in tools:
 | `Grep` | Search file contents with ripgrep or Python fallback |
 | `TodoWrite` | Update the live persisted task list |
 | `ReadArtifact` | Retrieve a full truncated tool output |
-| `SymbolSearch` | Find definitions, references, or lexically relevant files |
+| `SymbolSearch` | Find Tree-sitter definitions/references and search indexed files using deterministic dense token vectors |
 | `GitBranch` | Create a local branch |
 | `GitCommit` | Commit changes with a supplied or generated message |
 | `GitDraftPR` | Build a safe draft-PR command for review |
@@ -255,23 +257,6 @@ Every tool has a typed input schema and structured result/error behavior. Existi
 
 ---
 
-## Workspace Roots and Reference Isolation
-
-`ForgeRuntime` accepts explicitly configured additional workspace roots:
-
-```python
-runtime = ForgeRuntime(
-    workspace_root=Path("D:/projects/app"),
-    additional_workspace_roots=[Path("D:/projects/shared-library")],
-)
-```
-
-Additional path roots are read-only by default and are searched/indexed alongside the primary root. Use the `@<root-name>/<relative-path>` form (for example, `@additional-1/src/api.py`) with `Read`, `Glob`, and `Grep`. Project-manifest discovery is informational; it does not automatically grant access to discovered directories. Overlapping or duplicate roots are rejected.
-
-The canonical `claude code/src new` reference tree and symlink aliases resolving into it are excluded from project discovery, prompt file maps, search, indexing, skill/memory/subagent loading, checkpoints, artifact storage, E2B synchronization, and Git commit candidates. Explicit Git staging from an excluded path is refused. Selecting a worktree as the primary root remains supported, while nested generated/worktree directories stay excluded.
-
----
-
 ## 6. TUI, Plan Mode, Commands, and Skills
 
 ### 6.1 TUI commands
@@ -280,19 +265,23 @@ The canonical `claude code/src new` reference tree and symlink aliases resolving
 |---|---|
 | `/help` | Show commands |
 | `/plan` | Toggle read-only Plan Mode |
+| `/phase` | Show every approved plan phase and its status |
+| `/phase 1` or `/phase execute 1` | Execute only the selected approved phase |
 | `/rewind [turn]` | Restore a checkpoint turn |
 | `/remember <note>` | Save a repository memory note |
 | `/cost` | Display token and USD usage |
 | `/model [provider:model]` | Display or change the active model |
 | `/login`, `/keys` | Add or update provider credentials |
-| `/clear` | Clear conversation context |
+| `/clear` | Clear in-memory conversation context; preserve session history, checkpoints, plan, and todos |
 | `/exit`, `/quit` | Exit FORGE |
 
 Custom commands in `.forge/commands/*.md` also appear in help and support `$ARGUMENTS` expansion.
 
 ### 6.2 Plan Mode
 
-Plan Mode permits read-only exploration and ends with a written plan. The user can approve, edit, or reject it before changes are made. Approval converts the plan into live TodoWrite state. Rejection leaves Plan Mode active.
+Plan Mode permits read-only exploration and ends with a written plan. The user can approve, edit, or reject it before changes are made. Phased JSON and textual `Phase N` sections are captured separately. Approval converts the plan into live TodoWrite state and synchronizes a managed section in workspace `TODO.md`; rejection remains read-only and removes stale proposed todos. `/phase` lists all phases as `pending`, `in_progress`, or `completed`. After approval and exiting Plan Mode, `/phase N`, `/phase execute N`, or `Execute Phase N` performs that phase's implementation steps, not just a plan recap. Failed or interrupted phases remain `in_progress` with resume guidance.
+
+Structured todos are persisted in `.forge/todos.json`; session/checkpoint state is stored under `.forge/sessions/<session_id>`. `TODO.md` preserves content outside FORGE's managed markers and is included in runtime workspace context.
 
 Recommended for:
 
@@ -312,7 +301,7 @@ Press `Esc` or `Ctrl+C` during a run. FORGE:
 - prevents a subsequent model turn after cancellation;
 - collects discovered Bash workspace changes for checkpointing.
 
-This is strong mid-tool interruption. Provider calls are non-streaming, so literal mid-token interruption is not available. Arbitrary external side effects are not rolled back.
+This provides mid-tool interruption and, for supported streaming adapters, mid-stream token cancellation through per-chunk `cancel_event` checks and `StreamInterruptedError`. Arbitrary external side effects are not rolled back.
 
 ### 6.4 Lazy skills
 
@@ -418,7 +407,7 @@ Defaults:
 
 Compaction preserves the goal, plan, key decisions, unresolved errors, and recent messages. The default older-history summary is shallow unless a summarizer is supplied.
 
-Exact token counts depend on provider usage data and tokenizer availability. Local cache-prefix counters do not prove provider cache hits.
+`TokenCounter` uses actual provider usage telemetry for provider-aware calibration. Prompt-cache hit rate is tracked against a >=60% target; attainment is not guaranteed for every provider/request. Context compaction has an extractive fallback.
 
 ### 9.2 Artifact offloading
 
@@ -434,15 +423,17 @@ global -> repository -> subdirectory
 
 Use `/remember` for durable project guidance. The manager supports global/repository/subdirectory scopes; the current TUI command saves repository scope. Runtime loading is normally rooted at the repository unless explicitly targeted at a subdirectory.
 
+Structured tasks persist in `.forge/todos.json`. `TodoWrite` synchronizes a managed section in workspace `TODO.md`, preserves text outside FORGE's markers, and includes bounded TODO.md content in the runtime workspace context as data rather than instructions.
+
 ### 9.4 Code index
 
 - Python: tree-sitter definitions and references.
 - Notebooks: source indexing.
 - JS/TS/Go/Java/Rust: generic definition extraction and broad identifier references.
 - Updates: incremental SHA-256 change detection and deletion pruning.
-- Search: lexical token cosine similarity, not neural embeddings.
+- Search: deterministic 64-dimensional L2-normalized non-negative whole-token vectors, alongside Tree-sitter symbols.
 
-The index is in-memory. No persisted vector database or measured 100k-LOC `<300 ms` result is established.
+The vectors are persisted atomically as JSON. They are hashed lexical features rather than a neural model; camelCase/snake_case decomposition is not present, and `<300 ms` search latency remains an unmeasured target.
 
 ### 9.5 Checkpoints, rewind, and resume
 
@@ -450,7 +441,7 @@ Checkpoints use SHA-256 content-addressed file blobs and atomic metadata replace
 
 Workspace scanning is bounded to 10,000 entries, 5,000 files, 1 MiB per file, and 32 MiB total. It excludes VCS data, dependencies, caches, build outputs, `.forge`, secrets, and temporary files. Incomplete scans fail safely rather than reporting false deletions.
 
-Use `/rewind [turn]` to restore tracked files and conversation state. Use `--resume <session-id>` to continue a saved session.
+Use `/rewind` to step back one checkpoint, `/rewind <turn>` to select a turn, or `/rewind select` to choose from available checkpoints. A rewind restores tracked files, conversation, and plan state, prunes checkpoints after the selected turn, and removes tracked files that did not exist at that checkpoint. Use `--resume <session-id>` to continue a saved session; phase handoff text provides its actual session ID.
 
 **Boundary:** not every external edit, excluded file, oversized file, or post-checkpoint write is recoverable. Rewind does not preserve all original metadata/modes and has no retention policy.
 
@@ -506,14 +497,14 @@ Practical workflow:
 
 ### 11.1 Gemini free-tier rotation
 
-Configured free-tier models:
+Configured free-tier rotation order (lightweight models first):
 
-1. `gemini-3.8-flash`
-2. `gemini-3.6-flash`
-3. `gemini-3.5-flash-lite`
-4. `gemini-3.1-flash-lite`
+1. `gemini-3.5-flash-lite`
+2. `gemini-3.1-flash-lite`
+3. `gemini-3.6-flash`
+4. `gemini-3.8-flash`
 
-FORGE rotates away from cooling models, handles `Retry-After`, applies quota/daily cooldowns, and uses jittered retry/failover. Default minimum pacing is four seconds per free-model request.
+When the preferred free-tier model fails, FORGE advances through the pool and stays on the active healthy fallback rather than flapping back when the failed model's cooldown expires. Free-tier concurrency uses thread-safe slot-reservation pacing; bounded retry limits keep ordinary 5xx/transport retries independent of pool size. The default minimum pacing is four seconds per free-model request. `Retry-After` and quota/daily cooldowns are also respected.
 
 Environment controls:
 
@@ -582,7 +573,7 @@ The verifier detects conventional commands for:
 
 It executes through the configured sandbox, captures exit code/stdout/stderr and a Git diff summary, and stops at the first failed stage. Runtime-level verification can drive bounded fix attempts.
 
-Headless runs use the runtime adapter by default. Ordinary TUI runs do not automatically invoke the runtime post-run verification pass. If no commands are detected, runtime verification is skipped; direct `verify_once()` reports failure.
+The `[tool.forge.verification]` configuration in `pyproject.toml` defines all four offline stages: `build`, `lint`, `typecheck`, and `test`. Headless runs and completed ordinary TUI prompts invoke the runtime verification pass when auto-verification is enabled; Plan Mode stays read-only and skips it. The verifier captures command output and a diff summary and makes at most two evidence-guided repair attempts. Runtime verification skips a stage when no applicable command is configured (a direct `verify_once()` call reports failure instead).
 
 Always inspect the final command output and diff before treating a change as correct.
 
@@ -713,15 +704,26 @@ uv run pytest tests/test_red_team_40_attacks.py tests/test_chaos_scenarios.py -q
 
 Evidence artifacts:
 
-- `mutation-report.json`: 205 mutants, 130 killed, 75 survived, 63.41%.
+- Latest temporary mutation run: 439 mutants, 272 killed, 167 survived, 61.96%; the checked-in artifact was not overwritten.
 - `benchmarks/results/offline-fixture.json`: synthetic 100-task fixture results and fingerprints.
 - `tests/cassettes/`: recorded offline provider fixtures.
 - `docs/RED_TEAM_REPORT.md`: local 40-attack corpus report.
 - `docs/THREAT_MODEL.md`: security model and boundaries.
 
-Mutation testing targets only `policy/permissions.py`, `tools/base.py`, `orchestrator/plan_mode.py`, and `context/engine.py`. The aggregate passes, but the context engine’s targeted score is 43.06%; this is not whole-repository mutation coverage.
+Mutation testing targets only `policy/permissions.py`, `tools/base.py`, `orchestrator/plan_mode.py`, and `context/engine.py`. The aggregate passes, but the context engine’s targeted score is 47.06%; this is not whole-repository mutation coverage.
 
 Official NDV-Bench and SWE-bench Verified runs require their real datasets, hidden tests, live execution, and current pricing. The included fixtures do not substitute for them.
+
+### Documentation
+
+| Document | Scope |
+|---|---|
+| [report.md](report.md) | Requirement matrix, test evidence, residual gaps, and D1–D6 readiness |
+| [architecture.md](forge/docs/architecture.md) | Eight layers, data/control flow, and CrewAI/FORGE boundary |
+| [security-and-redteam.md](forge/docs/security-and-redteam.md) | STRIDE, credential storage, sandbox/egress limits, and local red-team evidence |
+| [workflows-and-verification.md](forge/docs/workflows-and-verification.md) | Plan phases, rewind/resume, tools, routing, verification, MCP, and telemetry |
+| [demo.md](forge/docs/demo.md) | Requested eight-minute spoken demo script |
+| [DEMO_VIDEO_GUIDE.md](forge/docs/DEMO_VIDEO_GUIDE.md) | Two-minute extension to meet the brief's ten-minute D6 runtime |
 
 ---
 
@@ -738,19 +740,19 @@ Official NDV-Bench and SWE-bench Verified runs require their real datasets, hidd
 - Context compaction, artifact retrieval, memory, and incremental indexing.
 - Content-addressed checkpoints, rewind, resume, and a real mid-edit kill test.
 - Real CrewAI backbone with explicit FORGE authority.
+- Cancellable OpenAI-compatible and Gemini SSE token streams.
 - MCP client/server, local dashboard, JSONL replay, and optional OTel.
 - Strong offline regression and security-corpus results.
 
 ### 15.2 Limitations
 
-- No provider-token streaming or true mid-token interruption.
 - Local execution is not a hard security sandbox.
-- Exact provider token/cache requirements are not fully proven.
-- Lexical search is not a true embedding index; 100k-LOC latency is unmeasured.
+- Provider token counts calibrate from reported usage; prompt-cache hit-rate tracking targets >=60%, but the target is not a guarantee for every provider/request.
+- The code index uses deterministic whole-token vectors, not a neural embedding model; camelCase/snake_case decomposition is not present and `<300 ms` latency is a target, not a measured result.
 - Checkpoint coverage is bounded and cannot recover never-saved changes.
 - Only implementers are worktree-isolated by default.
 - Subagent/notebook cancellation is not fully inherited.
-- Ordinary TUI runs do not automatically invoke runtime post-verification.
+- `[tool.forge.verification]` configures four offline stages: build, lint, typecheck, and test.
 - No browser rendering or visual-diff workflow.
 - Notebook execution is Python subprocess execution, not Jupyter.
 - MCP and OpenTelemetry are protocol subsets with external conformance pending.
@@ -764,24 +766,24 @@ Official NDV-Bench and SWE-bench Verified runs require their real datasets, hidd
 
 | Requirement group | Current posture |
 |---|---|
-| FR-01 loop/limits/interruption | Partial: strong mid-tool, no mid-token stream |
+| FR-01 loop/limits/interruption | Provider adapters support cancellable SSE token streaming; external side effects are not rolled back |
 | FR-02 tools | Met in local scope |
 | FR-03 stale writes | Met |
 | FR-04 permissions | Partial parser/isolation boundaries |
 | FR-05 Plan Mode | Met |
 | FR-06 subagents | Partial role model/isolation/cancellation boundaries |
 | FR-07 worktrees/merge | Met for tested safe cases; semantic conflicts escalate |
-| FR-08 context/tokens/cache | Partial |
-| FR-09 memory/index | Partial embedding/performance evidence |
+| FR-08 context/tokens/cache | Provider-aware usage calibration, >=60% cache-hit tracking target, and extractive compaction fallback |
+| FR-09 memory/index | Persisted 64-D non-negative whole-token vectors with Tree-sitter; <300 ms latency target remains unmeasured |
 | FR-10 checkpoints/recovery | Partial crash/scope boundaries |
 | FR-11 hooks | Met in tested scope |
 | FR-12 MCP | Partial protocol/conformance |
-| FR-13 verification | Partial across workflows |
+| FR-13 verification | Four offline stages configured: build, lint, typecheck, test |
 | FR-14 headless/CI/Git | Met locally; hosted CI external |
-| FR-15 routing/cost | Met in code/tests; live validation external |
+| FR-15 routing/cost | Sticky free-tier fallback, thread-safe slot pacing, bounded retries; live provider validation external |
 | FR-16 commands/skills | Met |
 | FR-17 OTel/transcript/dashboard | Partial OTel conformance |
 
 The assignment’s automatic-fail rule makes every MUST material. Local test success and fixture benchmark success should be presented alongside their boundaries, not as substitutes for hidden tests, official datasets, live services, or the required demo video.
 
-For the exhaustive analysis, coverage table, chaos evidence, D1–D6 status, grading comparison, and prioritized closure plan, see [`Report.md`](../Report.md).
+For the exhaustive analysis, coverage table, chaos evidence, D1–D6 status, grading comparison, and prioritized closure plan, see [report.md](report.md). The requested [eight-minute demo script](forge/docs/demo.md) is shorter than the assignment's ten-minute D6 requirement; extend it to ten minutes before submission and record the video.

@@ -29,8 +29,8 @@
 ## ADR-005: Static-Prefix Prompt Ordering & Auto-Compaction
 - **Status:** Accepted
 - **Context:** Long autonomous sessions quickly exhaust context windows and incur high input token costs.
-- **Decision:** Place immutable blocks (system prompt, sorted tool schemas, `FORGE.md` memory) at index 0 of every request (`build_cache_friendly_messages`) and trigger auto-compaction at 80% window utilization while preserving goal, plan, decisions, and unresolved errors.
-- **Consequences:** Stable prefixes and compaction make provider caching more likely and bound context growth while preserving the recorded engineering state. FORGE measures local prefix/cache-fit decisions; provider-reported cache-hit rate and a >=60% hit-rate guarantee are not claimed.
+- **Decision:** Place immutable blocks (system prompt, sorted tool schemas, `FORGE.md` memory) at index 0 of every request (`build_cache_friendly_messages`) and trigger auto-compaction at 80% window utilization while preserving goal, plan, decisions, and unresolved errors. Calibrate provider-aware token counts from actual usage telemetry and use extractive compaction as a fallback.
+- **Consequences:** Stable prefixes and compaction bound context growth while preserving the recorded engineering state. Provider-reported prompt-cache hits are tracked against a >=60% target; the target is not a measured guarantee for every provider or request.
 
 ## ADR-006: Namespaced MCP Tools Under Unified Permission Engine
 - **Status:** Accepted

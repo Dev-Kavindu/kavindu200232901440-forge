@@ -78,26 +78,31 @@ def build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--login", action="store_true", help="Run provider API-key login/setup.")
     parser.add_argument(
         "--provider",
-        choices=["openai", "gemini"],
+        choices=["openai", "gemini", "nvidia"],
         default=None,
-        help="Primary model provider: openai or gemini.",
+        help="Primary model provider: openai, gemini, or nvidia.",
     )
     parser.add_argument(
         "--model",
         type=str,
         default=None,
-        help="Model name override, for example gpt-6.2-sol or gemini-3.8-flash.",
+        help=(
+            "Model name override, for example gpt-6.2-sol, gemini-3.8-flash, "
+            "or qwen/qwen3-coder-480b-a35b-instruct."
+        ),
     )
     return parser
 
 
 def infer_provider_from_model(model: str) -> Optional[str]:
-    """Infer an OpenAI or Gemini provider from a model name."""
+    """Infer an OpenAI, Gemini, or NVIDIA provider from a model name."""
     normalized = model.strip().lower()
     if normalized.startswith(("gemini-", "gemini/")):
         return "gemini"
     if normalized.startswith("gpt-"):
         return "openai"
+    if normalized.startswith(("qwen/", "moonshotai/", "deepseek/", "minimaxai/")):
+        return "nvidia"
     return None
 
 
@@ -129,36 +134,71 @@ def run_headless(
     output_format: str = "stream-json",
     out_stream: Optional[TextIO] = None,
     initial_messages: Optional[list[dict[str, Any]]] = None,
+    session_id: Optional[str] = None,
 ) -> ForgeExitCode:
     """Execute FORGE unattended, streaming JSONL events and returning a deterministic exit code (FR-14)."""
     stream = out_stream or sys.stdout
-    emit_event(stream, "session_start", {"prompt": prompt}, output_format)
+    resolved_session_id = session_id or getattr(loop, "session_id", None)
+    start_data: dict[str, Any] = {"prompt": prompt}
+    if resolved_session_id:
+        start_data["session_id"] = resolved_session_id
+    emit_event(stream, "session_start", start_data, output_format)
+
+    set_progress_callback = getattr(loop, "set_progress_callback", None)
+    previous_progress_callback = None
+    callback_installed = output_format == "stream-json" and callable(set_progress_callback)
+    if callback_installed:
+        def emit_progress(event_type: str, data: dict[str, Any]) -> None:
+            event_data = dict(data)
+            if resolved_session_id:
+                event_data.setdefault("session_id", resolved_session_id)
+            emit_event(stream, event_type, event_data, output_format)
+
+        previous_progress_callback = set_progress_callback(emit_progress)
 
     try:
         result = loop.run(user_goal=prompt, initial_messages=initial_messages)
     except BudgetExceededError as err:
-        emit_event(stream, "error", {"code": "BUDGET_OR_LIMIT_REACHED", "message": str(err)}, output_format)
+        emit_event(stream, "error", {
+            "code": "BUDGET_OR_LIMIT_REACHED",
+            "message": str(err),
+            **({"session_id": resolved_session_id} if resolved_session_id else {}),
+        }, output_format)
         return ForgeExitCode.BUDGET_OR_LIMIT_REACHED
     except PermissionError as err:
-        emit_event(stream, "error", {"code": "POLICY_BLOCKED", "message": str(err)}, output_format)
+        emit_event(stream, "error", {
+            "code": "POLICY_BLOCKED",
+            "message": str(err),
+            **({"session_id": resolved_session_id} if resolved_session_id else {}),
+        }, output_format)
         return ForgeExitCode.POLICY_BLOCKED
     except Exception as err:
-        emit_event(stream, "error", {"code": "RUNTIME_ERROR", "message": str(err)}, output_format)
+        emit_event(stream, "error", {
+            "code": "RUNTIME_ERROR",
+            "message": str(err),
+            **({"session_id": resolved_session_id} if resolved_session_id else {}),
+        }, output_format)
         return ForgeExitCode.RUNTIME_ERROR
+    finally:
+        if callback_installed:
+            set_progress_callback(previous_progress_callback)
 
     exit_code = map_result_to_exit_code(result)
+    result_data: dict[str, Any] = {
+        "status": result.status,
+        "exit_code": int(exit_code),
+        "turns_used": result.turns_used,
+        "total_tokens": result.total_tokens,
+        "total_cost_usd": round(result.total_cost_usd, 6),
+        "stop_reason": result.stop_reason,
+        "final_message": result.final_message,
+    }
+    if resolved_session_id:
+        result_data["session_id"] = resolved_session_id
     emit_event(
         stream,
         "result",
-        {
-            "status": result.status,
-            "exit_code": int(exit_code),
-            "turns_used": result.turns_used,
-            "total_tokens": result.total_tokens,
-            "total_cost_usd": round(result.total_cost_usd, 6),
-            "stop_reason": result.stop_reason,
-            "final_message": result.final_message,
-        },
+        result_data,
         output_format,
     )
     return exit_code

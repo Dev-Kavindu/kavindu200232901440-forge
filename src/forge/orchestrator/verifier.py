@@ -1,5 +1,6 @@
 import json
 import subprocess
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -61,12 +62,31 @@ def detect_project_commands(workspace_root: Path) -> list[VerificationCommand]:
     # 1. Python projects (pyproject.toml / pytest.ini / tests/)
     pyproject = root / "pyproject.toml"
     if pyproject.is_file():
-        text = pyproject.read_text(encoding="utf-8", errors="replace").lower()
-        if "ruff" in text:
+        raw_config = pyproject.read_text(encoding="utf-8", errors="replace")
+        text = raw_config.lower()
+        try:
+            project_config = tomllib.loads(raw_config)
+        except tomllib.TOMLDecodeError:
+            project_config = {}
+        tool_config = project_config.get("tool")
+        forge_config = tool_config.get("forge") if isinstance(tool_config, dict) else None
+        verification = forge_config.get("verification") if isinstance(forge_config, dict) else None
+        configured_stages: set[str] = set()
+        if isinstance(verification, dict):
+            for stage in ("build", "lint", "typecheck", "test"):
+                command = verification.get(stage)
+                if isinstance(command, str) and command.strip():
+                    commands.append(
+                        VerificationCommand(stage=stage, command=command.strip())
+                    )
+                    configured_stages.add(stage)
+        if "lint" not in configured_stages and "ruff" in text:
             commands.append(VerificationCommand(stage="lint", command="ruff check ."))
-        if "mypy" in text:
+        if "typecheck" not in configured_stages and "mypy" in text:
             commands.append(VerificationCommand(stage="typecheck", command="mypy ."))
-        if "pytest" in text or (root / "tests").is_dir():
+        if "test" not in configured_stages and (
+            "pytest" in text or (root / "tests").is_dir()
+        ):
             commands.append(VerificationCommand(stage="test", command="pytest -v"))
     elif (root / "pytest.ini").is_file() or (root / "tests").is_dir():
         commands.append(VerificationCommand(stage="test", command="pytest -v"))

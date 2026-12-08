@@ -228,6 +228,8 @@ class TelemetryTracer:
         try:
             from opentelemetry.trace import Status, StatusCode
 
+            for key, value in self._otel_attributes(span.attributes).items():
+                native_span.set_attribute(key, value)
             attributes = {
                 "forge.duration_ms": span.duration_ms,
                 "forge.status": span.status,

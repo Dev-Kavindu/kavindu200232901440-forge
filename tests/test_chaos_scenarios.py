@@ -341,12 +341,12 @@ def test_disk_full_enospc_is_structured_and_preserves_existing_files(
     new_artifact_id = hashlib.sha256(serialized_output.encode("utf-8")).hexdigest()[:12]
     new_artifact = artifact_dir / f"{new_artifact_id}.txt"
 
-    original_write_text = Path.write_text
+    original_replace = tools_base.os.replace
 
-    def fail_artifact_write(path, data, *args, **kwargs):
-        if path == new_artifact:
+    def fail_artifact_replace(source, destination):
+        if Path(destination) == new_artifact:
             raise OSError(errno.ENOSPC, "No space left on device")
-        return original_write_text(path, data, *args, **kwargs)
+        return original_replace(source, destination)
 
     artifact_registry = ToolRegistry(PermissionEngine(mode=PermissionMode.ASK))
     artifact_registry.register(
@@ -370,7 +370,7 @@ def test_disk_full_enospc_is_structured_and_preserves_existing_files(
 
     artifact_stream = io.StringIO()
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "write_text", fail_artifact_write)
+        patch.setattr(tools_base.os, "replace", fail_artifact_replace)
         artifact_exit = run_headless(
             AgenticLoop(
                 model_fn=artifact_model,

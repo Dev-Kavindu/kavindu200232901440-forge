@@ -147,11 +147,15 @@ _DASHBOARD_HTML = """<!doctype html>
     .card small { display: block; margin-top: 7px; color: var(--faint); font-size: 11px; }
     .content-grid { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(300px, 0.75fr); gap: 16px; margin-top: 18px; }
     .panel { min-width: 0; border: 1px solid var(--border); border-radius: 17px; background: rgba(17, 24, 39, 0.88); box-shadow: 0 16px 44px rgba(0, 0, 0, 0.16); }
-    .panel-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 17px 19px; border-bottom: 1px solid var(--border); }
+    .panel-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 17px 19px; border-bottom: 1px solid var(--border); }
     .panel-title { display: flex; align-items: center; gap: 9px; }
     .panel-title h2 { margin: 0; font-size: 14px; font-weight: 680; }
     .panel-title p { margin: 4px 0 0; color: var(--faint); font-size: 11px; }
     .count-badge { padding: 4px 8px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); background: rgba(148, 163, 184, 0.06); font-size: 11px; }
+    .span-filters { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+    .filter-pill { padding: 5px 9px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); background: rgba(148, 163, 184, 0.05); font-size: 10px; cursor: pointer; }
+    .filter-pill[aria-pressed="true"] { border-color: rgba(103, 232, 249, 0.42); color: #a5f3fc; background: rgba(103, 232, 249, 0.09); }
+    .filter-pill:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
     #tree, #activity { min-height: 310px; padding: 12px; }
     .span-node { margin: 5px 0; border: 1px solid transparent; border-radius: 11px; }
     .span-node[open] { border-color: rgba(148, 163, 184, 0.10); background: rgba(15, 23, 42, 0.44); }
@@ -165,6 +169,11 @@ _DASHBOARD_HTML = """<!doctype html>
     .badge.duration { color: #a5f3fc; border-color: rgba(103, 232, 249, 0.16); background: rgba(103, 232, 249, 0.06); }
     .badge.status-ok, .badge.status-completed, .badge.status-success { color: #a7f3d0; border-color: rgba(52, 211, 153, 0.20); background: rgba(52, 211, 153, 0.07); }
     .badge.status-error, .badge.status-failed { color: #fecdd3; border-color: rgba(251, 113, 133, 0.24); background: rgba(251, 113, 133, 0.07); }
+    .badge.token-delta-up { color: #fde68a; border-color: rgba(251, 191, 36, 0.32); background: rgba(251, 191, 36, 0.10); font-weight: 750; }
+    .badge.token-delta-down { color: #a7f3d0; border-color: rgba(52, 211, 153, 0.20); background: rgba(52, 211, 153, 0.07); }
+    .span-copy { padding: 3px 7px; border: 1px solid var(--border-bright); border-radius: 7px; color: #cbd5e1; background: rgba(30, 41, 59, 0.65); font-size: 10px; cursor: pointer; }
+    .span-copy:hover { border-color: rgba(103, 232, 249, 0.42); color: #a5f3fc; }
+    .span-copy:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
     .span-body { padding: 0 13px 11px 29px; }
     .attributes { max-height: 210px; overflow: auto; padding: 10px 11px; border: 1px solid rgba(148, 163, 184, 0.09); border-radius: 8px; color: #94a3b8; background: rgba(2, 6, 23, 0.38); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 10px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
     .span-children { margin-left: 17px; padding-left: 12px; border-left: 1px solid rgba(148, 163, 184, 0.16); }
@@ -241,6 +250,11 @@ _DASHBOARD_HTML = """<!doctype html>
       <section class="panel" aria-labelledby="tree-heading">
         <div class="panel-header">
           <div class="panel-title"><div><h2 id="tree-heading">Span tree</h2><p>Nested turns, tools, and subagents</p></div></div>
+          <div class="span-filters" role="group" aria-label="Filter spans">
+            <button class="filter-pill" id="span-filter-all" data-filter="all" type="button" aria-pressed="true">All</button>
+            <button class="filter-pill" id="span-filter-errors" data-filter="errors" type="button" aria-pressed="false">Errors</button>
+            <button class="filter-pill" id="span-filter-balancer" data-filter="balancer-pacing" type="button" aria-pressed="false">Balancer/Pacing</button>
+          </div>
           <span class="count-badge" id="span-count">0 spans</span>
         </div>
         <div id="tree"><div class="empty-state"><div><strong>Waiting for telemetry</strong><span>Completed spans appear here as FORGE runs.</span></div></div></div>
@@ -277,12 +291,29 @@ _DASHBOARD_HTML = """<!doctype html>
     const errorMessage = document.getElementById('error-message');
     const refreshButton = document.getElementById('refresh-button');
     const pollToggle = document.getElementById('poll-toggle');
+    const spanFilterButtons = [
+      document.getElementById('span-filter-all'),
+      document.getElementById('span-filter-errors'),
+      document.getElementById('span-filter-balancer'),
+    ];
     let refreshInFlight = false;
     let pollingPaused = false;
+    let activeSpanFilter = 'all';
+    let latestPayload = null;
+    let renderedStateFingerprint = null;
+    const expandedSpanIds = new Set();
 
     function fmtFixed(value, digits = 2) {
       const numeric = Number(value);
       return (Number.isFinite(numeric) ? numeric : 0).toFixed(digits);
+    }
+
+    function fmtDuration(value) {
+      const numeric = Number(value);
+      const durationMs = Number.isFinite(numeric) && numeric >= 0 ? numeric : 0;
+      return durationMs >= 1000
+        ? `${fmtFixed(durationMs / 1000, 2)} s`
+        : `${fmtFixed(durationMs, 1)} ms`;
     }
 
     function fmtNumber(value) {
@@ -359,20 +390,31 @@ _DASHBOARD_HTML = """<!doctype html>
         data,
         attributes,
         children: Array.isArray(data.children) ? data.children : [],
+        spanId: String(data.span_id ?? ''),
         name: String(data.name ?? 'Unnamed span'),
         statusName,
         statusClass: `status-${safeStatus}`,
-        duration: fmtFixed(data.duration_ms, 1),
+        duration: fmtDuration(data.duration_ms),
         tool: attributes.tool ?? attributes.tool_name ?? null,
         agent: attributes.agent ?? attributes.agent_name ?? attributes.subagent ?? null,
+        provider: attributes.provider ?? attributes['gen_ai.provider.name'] ?? null,
+        model: attributes.model ?? attributes['gen_ai.request.model'] ?? null,
+        inputTokens: attributes.input_tokens ?? attributes['gen_ai.usage.input_tokens'] ?? null,
+        outputTokens: attributes.output_tokens ?? attributes['gen_ai.usage.output_tokens'] ?? null,
+        category: attributes.category ?? null,
       };
     }
 
-    function spanNode(span) {
+    function spanNode(span, tokenDeltas) {
       const parts = spanParts(span);
       const node = document.createElement('details');
       node.className = 'span-node';
-      node.open = true;
+      node.open = expandedSpanIds.has(parts.spanId);
+      node.addEventListener('toggle', () => {
+        if (!parts.spanId) return;
+        if (node.open) expandedSpanIds.add(parts.spanId);
+        else expandedSpanIds.delete(parts.spanId);
+      });
       const summary = document.createElement('summary');
       summary.className = 'span-summary';
       const name = document.createElement('span');
@@ -380,9 +422,31 @@ _DASHBOARD_HTML = """<!doctype html>
       name.textContent = parts.name;
       const badges = document.createElement('span');
       badges.className = 'span-badges';
-      badges.append(badge(`${parts.duration} ms`, 'duration'), badge(parts.statusName, parts.statusClass));
+      badges.append(badge(parts.duration, 'duration'), badge(parts.statusName, parts.statusClass));
       if (parts.tool !== null) badges.append(badge(`tool · ${parts.tool}`));
       if (parts.agent !== null) badges.append(badge(`agent · ${parts.agent}`));
+      if (parts.provider !== null) badges.append(badge(`provider · ${parts.provider}`));
+      if (parts.model !== null) badges.append(badge(`model · ${parts.model}`));
+      if (parts.inputTokens !== null) badges.append(badge(`in · ${fmtNumber(parts.inputTokens)}`));
+      if (parts.outputTokens !== null) badges.append(badge(`out · ${fmtNumber(parts.outputTokens)}`));
+      if (tokenDeltas.has(parts.spanId)) {
+        const delta = tokenDeltas.get(parts.spanId);
+        const deltaClass = delta > 0 ? 'token-delta-up' : delta < 0 ? 'token-delta-down' : '';
+        const sign = delta > 0 ? '+' : '';
+        badges.append(badge(`Δ input ${sign}${fmtNumber(delta)}`, deltaClass));
+      }
+      if (parts.category !== null) badges.append(badge(String(parts.category)));
+      const copyButton = document.createElement('button');
+      copyButton.className = 'span-copy';
+      copyButton.type = 'button';
+      copyButton.textContent = 'Copy JSON';
+      copyButton.setAttribute('aria-label', `Copy JSON for ${parts.name}`);
+      copyButton.addEventListener('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        void copySpanJson(span, copyButton);
+      });
+      badges.append(copyButton);
       summary.append(name, badges);
       node.append(summary);
 
@@ -400,10 +464,34 @@ _DASHBOARD_HTML = """<!doctype html>
       if (parts.children.length > 0) {
         const children = document.createElement('div');
         children.className = 'span-children';
-        for (const child of parts.children) children.append(spanNode(child));
+        for (const child of parts.children) children.append(spanNode(child, tokenDeltas));
         node.append(children);
       }
       return node;
+    }
+
+    async function copySpanJson(span, button) {
+      const json = JSON.stringify(span, null, 2);
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(json);
+        } else {
+          const field = document.createElement('textarea');
+          field.value = json;
+          field.setAttribute('readonly', '');
+          field.style.position = 'fixed';
+          field.style.opacity = '0';
+          document.body.append(field);
+          field.select();
+          const copied = document.execCommand('copy');
+          field.remove();
+          if (!copied) throw new Error('Clipboard access is unavailable.');
+        }
+        button.textContent = 'Copied';
+      } catch (error) {
+        button.textContent = 'Copy failed';
+        button.title = error instanceof Error ? error.message : String(error);
+      }
     }
 
     function flattenSpans(spans) {
@@ -417,6 +505,46 @@ _DASHBOARD_HTML = """<!doctype html>
       };
       visit(spans);
       return flattened;
+    }
+
+    function inputTokenDeltas(spans) {
+      const turns = flattenSpans(spans)
+        .filter(parts => parts.name === 'agent.turn' && parts.spanId)
+        .map(parts => ({
+          spanId: parts.spanId,
+          inputTokens: Number(parts.inputTokens),
+          startTime: Number(parts.data.start_time_ns),
+        }))
+        .filter(turn => Number.isFinite(turn.inputTokens) && Number.isFinite(turn.startTime))
+        .sort((left, right) => left.startTime - right.startTime);
+      const deltas = new Map();
+      for (let index = 1; index < turns.length; index += 1) {
+        deltas.set(turns[index].spanId, turns[index].inputTokens - turns[index - 1].inputTokens);
+      }
+      return deltas;
+    }
+
+    function filterSpanTree(spans, filter) {
+      if (filter === 'all') return spans;
+      const matches = span => {
+        const parts = spanParts(span);
+        if (filter === 'errors') {
+          return ['error', 'failed'].includes(parts.statusName.toLowerCase())
+            || Boolean(parts.data.error_message);
+        }
+        return ['balancer', 'pacing'].includes(String(parts.category).toLowerCase())
+          || parts.name.startsWith('router.');
+      };
+      const visit = items => {
+        const filtered = [];
+        for (const item of Array.isArray(items) ? items : []) {
+          const parts = spanParts(item);
+          const children = visit(parts.children);
+          if (matches(item) || children.length > 0) filtered.push({ ...item, children });
+        }
+        return filtered;
+      };
+      return visit(spans);
     }
 
     function emptyState(title, message) {
@@ -459,7 +587,7 @@ _DASHBOARD_HTML = """<!doctype html>
         name.textContent = parts.name;
         const meta = document.createElement('div');
         meta.className = 'activity-meta';
-        meta.textContent = `${fmtTimestamp(parts.data.start_time_ns)} · ${parts.duration} ms`;
+        meta.textContent = `${fmtTimestamp(parts.data.start_time_ns)} · ${parts.duration}`;
         content.append(name, meta);
         row.append(content, badge(parts.statusName, parts.statusClass));
         list.append(row);
@@ -485,7 +613,20 @@ _DASHBOARD_HTML = """<!doctype html>
       }
     }
 
-    function renderState(payload) {
+    function stateFingerprint(payload) {
+      if (!payload || typeof payload !== 'object') return JSON.stringify(payload);
+      const state = { ...payload };
+      delete state.updated_at_ns;
+      return JSON.stringify(state);
+    }
+
+    function renderState(payload, force = false) {
+      latestPayload = payload;
+      const fingerprint = stateFingerprint(payload);
+      if (!force && fingerprint === renderedStateFingerprint) {
+        clearError();
+        return;
+      }
       const state = payload && typeof payload === 'object' ? payload : {};
       const usage = state.usage && typeof state.usage === 'object' ? state.usage : {};
       const totals = state.totals && typeof state.totals === 'object' ? state.totals : {};
@@ -509,16 +650,25 @@ _DASHBOARD_HTML = """<!doctype html>
         card('Subagents', fmtNumber(totals.subagents), 'Delegated tasks', '#818cf8'),
       );
 
+      const visibleSpans = filterSpanTree(spans, activeSpanFilter);
+      const tokenDeltas = inputTokenDeltas(spans);
       tree.replaceChildren();
-      spanCount.textContent = `${flattenSpans(spans).length} spans`;
-      if (spans.length === 0) {
+      const totalSpanCount = flattenSpans(spans).length;
+      const visibleSpanCount = flattenSpans(visibleSpans).length;
+      spanCount.textContent = activeSpanFilter === 'all'
+        ? `${totalSpanCount} spans`
+        : `${visibleSpanCount} of ${totalSpanCount} spans`;
+      if (visibleSpans.length === 0 && spans.length === 0) {
         tree.append(emptyState('No completed spans yet', 'Telemetry appears after a turn, tool call, or subagent finishes.'));
+      } else if (visibleSpans.length === 0) {
+        tree.append(emptyState('No matching spans', 'Try another span filter to see more activity.'));
       } else {
-        for (const span of spans) tree.append(spanNode(span));
+        for (const span of visibleSpans) tree.append(spanNode(span, tokenDeltas));
       }
-      renderActivity(spans, usage);
+      renderActivity(visibleSpans, usage);
       lastUpdated.textContent = `Updated ${fmtTimestamp(state.updated_at_ns)}`;
       clearError();
+      renderedStateFingerprint = fingerprint;
     }
 
     async function refresh(force = false) {
@@ -542,6 +692,18 @@ _DASHBOARD_HTML = """<!doctype html>
     }
 
     refreshButton.addEventListener('click', () => refresh(true));
+    for (const button of spanFilterButtons) {
+      button.addEventListener('click', () => {
+        activeSpanFilter = button.dataset.filter ?? 'all';
+        for (const filterButton of spanFilterButtons) {
+          filterButton.setAttribute(
+            'aria-pressed',
+            String(filterButton === button),
+          );
+        }
+        if (latestPayload !== null) renderState(latestPayload, true);
+      });
+    }
     pollToggle.addEventListener('click', () => {
       pollingPaused = !pollingPaused;
       pollToggle.textContent = pollingPaused ? 'Resume' : 'Pause';
@@ -596,7 +758,23 @@ def build_dashboard_state(
         return numeric if math.isfinite(numeric) else default
 
     def timestamp_ns(value: Any, default: int = 0) -> int:
-        return int(finite_number(value, float(default)))
+        if isinstance(value, bool):
+            return default
+        if isinstance(value, int):
+            return value
+        numeric = finite_number(value, float(default))
+        return int(numeric)
+
+    def parsed_timestamp_ns(value: Any) -> Optional[int]:
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return int(numeric) if math.isfinite(numeric) else None
 
     span_data = [
         event.get("data")
@@ -606,8 +784,18 @@ def build_dashboard_state(
     spans: list[dict[str, Any]] = [
         span for span in span_data if isinstance(span, dict) and span.get("span_id")
     ]
-    nodes: dict[str, dict[str, Any]] = {
-        str(span["span_id"]): {
+    nodes: dict[str, dict[str, Any]] = {}
+    for span in spans:
+        start_time_ns = parsed_timestamp_ns(span.get("start_time_ns"))
+        end_time_ns = parsed_timestamp_ns(span.get("end_time_ns"))
+        duration_ms = finite_number(span.get("duration_ms"))
+        if (
+            start_time_ns is not None
+            and end_time_ns is not None
+            and end_time_ns >= start_time_ns
+        ):
+            duration_ms = (end_time_ns - start_time_ns) / 1_000_000.0
+        nodes[str(span["span_id"])] = {
             **span,
             "attributes": (
                 span.get("attributes")
@@ -615,11 +803,10 @@ def build_dashboard_state(
                 else {}
             ),
             "children": [],
-            "duration_ms": finite_number(span.get("duration_ms")),
-            "start_time_ns": timestamp_ns(span.get("start_time_ns")),
+            "duration_ms": duration_ms,
+            "start_time_ns": start_time_ns if start_time_ns is not None else 0,
+            "end_time_ns": end_time_ns if end_time_ns is not None else 0,
         }
-        for span in spans
-    }
     roots: list[dict[str, Any]] = []
     for span in spans:
         node = nodes[str(span["span_id"])]

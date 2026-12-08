@@ -9,6 +9,11 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.tox/
+.nox/
 .coverage
 .coverage.*
 coverage.xml
@@ -26,6 +31,7 @@ build/
 
 # Legacy CrewAI runtime state
 .crewai/
+.tmp-crewai-probe/
 
 # IDE and OS files
 .vscode/

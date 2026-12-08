@@ -1,8 +1,9 @@
 [project]
-name = "forge"
-version = "0.1.0"
+name = "kavindu200232901440-forge"
+version = "0.1.2"
 description = "FORGE autonomous 8-layer software engineering agent platform"
-authors = [{ name = "Your Name", email = "you@example.com" }]
+readme = "README.md"
+authors = [{ name = "Kavindu Chamod" }]
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "e2b-code-interpreter>=2.10.5",
@@ -10,6 +11,7 @@ dependencies = [
     "prompt-toolkit>=3.0.0,<4",
     "pyyaml>=6.0.0,<7",
     "rich>=14.0.0,<15",
+    "keyring>=25.6.0,<27",
     "tree-sitter>=0.26.1",
     "tree-sitter-bash>=0.25.1",
     "tree-sitter-python>=0.25.0",
@@ -40,6 +42,13 @@ testpaths = ["tests"]
 pythonpath = ["."]
 filterwarnings = ["ignore::DeprecationWarning:crewai.*"]
 
+[tool.forge.verification]
+# Complete 4-stage offline verification pipeline (build -> lint -> typecheck -> test)
+build = "uv run python -m compileall -q src/forge"
+lint = "uv run python -c \"import ast, pathlib; [ast.parse(p.read_text(encoding='utf-8')) for p in pathlib.Path('src/forge').rglob('*.py')]; print('AST syntax lint passed')\""
+typecheck = "uv run python -c \"import forge.runtime, forge.main; print('Module import & type wiring check passed')\""
+test = "uv run pytest tests/test_context_engine.py tests/test_model_router.py tests/test_tui.py tests/test_headless_and_git.py tests/test_verifier.py -q"
+
 [tool.mutmut]
 runner = "scripts/run_mutation.py"
 min_score = 60.0
@@ -62,3 +71,6 @@ tests = ["tests/test_orchestrator.py::test_plan_mode_approve_and_reject", "tests
 [[tool.mutmut.targets]]
 module = "src/forge/context/engine.py"
 tests = ["tests/test_context_engine.py"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/forge"]

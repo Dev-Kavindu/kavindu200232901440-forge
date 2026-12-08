@@ -25,6 +25,39 @@ def test_detect_project_commands_for_python_and_node(tmp_path: Path):
     assert ("test", "npm test") in stages_and_cmds
 
 
+def test_detect_project_commands_uses_explicit_forge_verification_config(tmp_path: Path):
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.forge.verification]\n"
+        "build = 'uv run python -m compileall -q src/forge'\n"
+        "test = 'uv run pytest tests/test_context_engine.py -q'\n"
+        "[tool.pytest.ini_options]\n"
+        "testpaths = ['tests']\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests").mkdir()
+
+    commands = detect_project_commands(tmp_path)
+
+    assert [(command.stage, command.command) for command in commands] == [
+        ("build", "uv run python -m compileall -q src/forge"),
+        ("test", "uv run pytest tests/test_context_engine.py -q"),
+    ]
+
+
+def test_detect_project_commands_falls_back_when_pyproject_toml_is_invalid(tmp_path: Path):
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.forge.verification\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests").mkdir()
+
+    commands = detect_project_commands(tmp_path)
+
+    assert [(command.stage, command.command) for command in commands] == [
+        ("test", "pytest -v")
+    ]
+
+
 def test_verifier_never_reports_success_without_evidence(tmp_path: Path):
     engine = SelfVerificationEngine(tmp_path, commands=[])
     report = engine.verify_once()

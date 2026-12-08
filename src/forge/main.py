@@ -5,6 +5,7 @@ from typing import Optional
 from forge.cli.headless import ForgeExitCode, build_cli_parser, infer_provider_from_model, run_headless
 from forge.runtime import ForgeRuntime
 from forge.config_store import GlobalConfigStore
+from forge.credential_store import CredentialStoreError
 from forge.workspace import WorkspaceExclusionPolicy
 
 
@@ -57,9 +58,18 @@ def _has_valid_configured_key(
     workspace = _workspace_api_keys(root)
     global_config = config_store.load()
 
-    providers = [provider] if provider in ("gemini", "openai") else ["gemini", "openai"]
+    providers = (
+        [provider]
+        if provider in ("gemini", "openai", "nvidia")
+        else ["gemini", "openai", "nvidia"]
+    )
+    env_names = {
+        "gemini": "GEMINI_API_KEY",
+        "openai": "OPENAI_API_KEY",
+        "nvidia": "NVIDIA_API_KEY",
+    }
     for candidate in providers:
-        env_name = "GEMINI_API_KEY" if candidate == "gemini" else "OPENAI_API_KEY"
+        env_name = env_names[candidate]
         resolved = os.getenv(env_name)
         if not _is_valid_api_key(resolved):
             resolved = workspace.get(env_name)
@@ -152,7 +162,8 @@ def run(argv: list[str] | None = None) -> int:
         selected_provider = infer_provider_from_model(args.model)
     if args.model and selected_provider is None:
         print(
-            "Could not infer provider from model. Use --provider openai or --provider gemini.",
+            "Could not infer provider from model. Use --provider openai, --provider gemini, "
+            "or --provider nvidia.",
             file=sys.stderr,
         )
         return int(ForgeExitCode.RUNTIME_ERROR)
@@ -213,24 +224,31 @@ def run(argv: list[str] | None = None) -> int:
         loop = runtime.create_loop()
         if getattr(runtime, "auto_verify", False):
             loop = _RuntimeRunAdapter(runtime)
-        return int(run_headless(
-            loop,
-            prompt=args.prompt,
-            output_format=args.output_format,
-            initial_messages=initial_messages,
-        ))
+        headless_options = {
+            "prompt": args.prompt,
+            "output_format": args.output_format,
+            "initial_messages": initial_messages,
+        }
+        session_id = getattr(runtime, "session_id", None)
+        if session_id:
+            headless_options["session_id"] = session_id
+        return int(run_headless(loop, **headless_options))
 
     dry_run = bool(args.dry_run or os.getenv("PYTEST_CURRENT_TEST"))
     config_store = GlobalConfigStore()
     if args.setup or args.login:
         from forge.cli.tui import ForgeInteractiveTUI, run_onboarding_wizard
 
-        runtime = run_onboarding_wizard(
-            workspace_root=Path.cwd(),
-            config_store=config_store,
-            dry_run=dry_run,
-            auto_verify=args.auto_verify and not dry_run,
-        )
+        try:
+            runtime = run_onboarding_wizard(
+                workspace_root=Path.cwd(),
+                config_store=config_store,
+                dry_run=dry_run,
+                auto_verify=args.auto_verify and not dry_run,
+            )
+        except CredentialStoreError as err:
+            print(str(err), file=sys.stderr)
+            return int(ForgeExitCode.RUNTIME_ERROR)
         tui = ForgeInteractiveTUI(runtime=runtime, dry_run=dry_run)
         return tui.run()
 
@@ -238,19 +256,28 @@ def run(argv: list[str] | None = None) -> int:
         provider_for_check = selected_provider
         if provider_for_check is None and args.model:
             provider_for_check = infer_provider_from_model(args.model)
-        if not _has_valid_configured_key(
-            config_store,
-            provider=provider_for_check,
-            workspace_root=Path.cwd(),
-        ):
+        try:
+            has_key = _has_valid_configured_key(
+                config_store,
+                provider=provider_for_check,
+                workspace_root=Path.cwd(),
+            )
+        except CredentialStoreError as err:
+            print(str(err), file=sys.stderr)
+            return int(ForgeExitCode.RUNTIME_ERROR)
+        if not has_key:
             from forge.cli.tui import ForgeInteractiveTUI, run_onboarding_wizard
 
-            runtime = run_onboarding_wizard(
-                workspace_root=Path.cwd(),
-                config_store=config_store,
-                dry_run=False,
-                auto_verify=args.auto_verify,
-            )
+            try:
+                runtime = run_onboarding_wizard(
+                    workspace_root=Path.cwd(),
+                    config_store=config_store,
+                    dry_run=False,
+                    auto_verify=args.auto_verify,
+                )
+            except CredentialStoreError as err:
+                print(str(err), file=sys.stderr)
+                return int(ForgeExitCode.RUNTIME_ERROR)
             if args.resume:
                 try:
                     _, state = runtime.resume(args.resume)
@@ -298,12 +325,16 @@ def run(argv: list[str] | None = None) -> int:
         ):
             from forge.cli.tui import ForgeInteractiveTUI, run_onboarding_wizard
 
-            runtime = run_onboarding_wizard(
-                workspace_root=Path.cwd(),
-                config_store=config_store,
-                dry_run=False,
-                auto_verify=args.auto_verify,
-            )
+            try:
+                runtime = run_onboarding_wizard(
+                    workspace_root=Path.cwd(),
+                    config_store=config_store,
+                    dry_run=False,
+                    auto_verify=args.auto_verify,
+                )
+            except CredentialStoreError as storage_error:
+                print(str(storage_error), file=sys.stderr)
+                return int(ForgeExitCode.RUNTIME_ERROR)
             tui = ForgeInteractiveTUI(runtime=runtime, dry_run=False)
             return tui.run()
         print(str(err), file=sys.stderr)

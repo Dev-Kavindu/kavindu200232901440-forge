@@ -117,6 +117,7 @@ class SessionState:
     current_turn: int
     messages: list[dict[str, Any]]
     tracked_files: list[str]
+    plan_state: Optional[dict[str, Any]] = None
 
 
 class CheckpointManager:
@@ -184,6 +185,7 @@ class CheckpointManager:
         turn: int,
         messages: list[dict[str, Any]],
         touched_files: list[str],
+        plan_state: Optional[dict[str, Any]] = None,
     ) -> None:
         """Snapshot all tracked + newly touched files and persist session state atomically."""
         if not isinstance(turn, int) or isinstance(turn, bool) or turn < 1:
@@ -205,6 +207,7 @@ class CheckpointManager:
             "turn": turn,
             "messages": messages,
             "files": file_manifest,
+            "plan_state": plan_state,
         }
         _atomic_write_json(self.turns_dir / f"turn_{turn}.json", turn_payload)
 
@@ -213,18 +216,66 @@ class CheckpointManager:
             "current_turn": turn,
             "messages": messages,
             "tracked_files": sorted(self._tracked_files),
+            "plan_state": plan_state,
         }
         _atomic_write_json(self.session_file, session_payload)
         self.current_turn = turn
 
+    def available_turns(self) -> list[int]:
+        """Return the numeric checkpoint turns currently persisted for this session."""
+        turns = []
+        for path in self.turns_dir.glob("turn_*.json"):
+            suffix = path.stem.removeprefix("turn_")
+            if suffix.isdigit():
+                turns.append(int(suffix))
+        return sorted(turns)
+
+    def update_plan_state(self, plan_state: dict[str, Any]) -> None:
+        """Update session/plan metadata after a state change outside a loop checkpoint."""
+        if self.current_turn < 1:
+            return
+        turn_file = self.turns_dir / f"turn_{self.current_turn}.json"
+        if not turn_file.is_file():
+            raise FileNotFoundError(
+                f"Checkpoint for current turn {self.current_turn} does not exist."
+            )
+
+        turn_payload = json.loads(turn_file.read_text(encoding="utf-8"))
+        turn_payload["plan_state"] = plan_state
+        _atomic_write_json(turn_file, turn_payload)
+
+        if self.session_file.is_file():
+            session_payload = json.loads(self.session_file.read_text(encoding="utf-8"))
+        else:
+            session_payload = {
+                "session_id": self.session_id,
+                "current_turn": self.current_turn,
+                "messages": turn_payload["messages"],
+                "tracked_files": sorted(self._tracked_files),
+            }
+        session_payload["plan_state"] = plan_state
+        _atomic_write_json(self.session_file, session_payload)
+
     def rewind(self, target_turn: int) -> SessionState:
         """Restore both conversation messages and workspace file state to target_turn (/rewind)."""
+        if (
+            not isinstance(target_turn, int)
+            or isinstance(target_turn, bool)
+            or target_turn < 1
+        ):
+            raise ValueError("Checkpoint turn must be a positive integer.")
+        if target_turn > self.current_turn:
+            raise ValueError(
+                f"Checkpoint turn {target_turn} is later than current turn {self.current_turn}."
+            )
+
         turn_file = self.turns_dir / f"turn_{target_turn}.json"
         if not turn_file.exists():
             raise FileNotFoundError(f"Checkpoint for turn {target_turn} does not exist.")
 
         data = json.loads(turn_file.read_text(encoding="utf-8"))
         target_files: dict[str, Optional[str]] = data["files"]
+        plan_state = data.get("plan_state")
 
         # Restore every file tracked across the session to its exact state at target_turn
         all_known_files = self._tracked_files.union(target_files.keys())
@@ -246,15 +297,20 @@ class CheckpointManager:
             "current_turn": target_turn,
             "messages": data["messages"],
             "tracked_files": sorted(self._tracked_files),
+            "plan_state": plan_state,
         }
         _atomic_write_json(self.session_file, session_payload)
         self.current_turn = target_turn
+        for later_turn in self.available_turns():
+            if later_turn > target_turn:
+                (self.turns_dir / f"turn_{later_turn}.json").unlink()
 
         return SessionState(
             session_id=self.session_id,
             current_turn=target_turn,
             messages=data["messages"],
             tracked_files=sorted(self._tracked_files),
+            plan_state=plan_state,
         )
 
     @classmethod

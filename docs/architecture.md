@@ -15,7 +15,7 @@ FORGE is an autonomous software-engineering platform organized into **eight laye
 +-----------------------------------v-----------------------------------+
 | Layer 2: Orchestrator (src/forge/orchestrator/)                       |
 |   CrewAI Flow/Crew adapter, AgenticLoop, Plan Mode, Subagents,         |
-|   ModelRouter, ContextCompaction boundary, SelfVerificationEngine     |
+|   ModelRouter, streaming cancellation, ContextCompaction, verifier    |
 +-----------------------------------+-----------------------------------+
                                     |
 +-----------------------------------v-----------------------------------+
@@ -35,7 +35,7 @@ FORGE is an autonomous software-engineering platform organized into **eight laye
                                     |
 +-----------------------------------v-----------------------------------+
 | Layer 6: Memory & Code Index (src/forge/memory/)                      |
-|   Hierarchical FORGE.md, incremental symbols/references, lexical index|
+|   Hierarchical FORGE.md, Tree-sitter symbols, persisted dense vectors |
 +-----------------------------------+-----------------------------------+
                                     |
 +-----------------------------------v-----------------------------------+
@@ -55,14 +55,14 @@ The diagram shows dependency direction, not a claim that every request traverses
 
 | Layer | Module Path | Implemented Capabilities | Requirements |
 |---|---|---|---|
-| **1. CLI & Interaction** | `src/forge/cli/`, `src/forge/main.py` | Interactive TUI; headless `stream-json`; deterministic exit codes; safe Git helpers; slash commands; lazy skills; local dashboard; MCP server entry point. | FR-14, FR-16, FR-17 |
-| **2. Orchestrator** | `src/forge/orchestrator/` | Bounded model → parallel-tool → observation loop; cancellation checkpoints; Plan Mode; production subagent scheduler; CrewAI phase Flow; role routing, retries, failover, and budget reservation; evidence-backed verification and fix attempts. | FR-01, FR-05, FR-06, FR-13, FR-15 |
+| **1. CLI & Interaction** | `src/forge/cli/`, `src/forge/main.py` | Interactive TUI; headless `stream-json` session, turn, tool, and terminal records; deterministic exit codes; safe Git helpers; slash commands; lazy skills; local dashboard; MCP server entry point. Progress records omit tool arguments and output and are separate from provider token streaming. TUI and headless completed runs call the runtime verifier when enabled and configured. | FR-13, FR-14, FR-16, FR-17 |
+| **2. Orchestrator** | `src/forge/orchestrator/` | Bounded model → parallel-tool → observation loop; cancellation checkpoints and mid-stream token cancellation; Plan Mode and per-phase execution; production subagent scheduler; CrewAI phase Flow; sticky free-tier fallback, bounded retries, role routing, budget reservation, and thread-safe request pacing; evidence-backed verification and bounded fix attempts. Uncommitted call reservations are released on unexpected exceptions. | FR-01, FR-05, FR-06, FR-13, FR-15 |
 | **3. Tools & MCP** | `src/forge/tools/`, `src/forge/mcp/` | Typed registry; atomic file/notebook edits; persistent Bash and background jobs; search/todo/artifact tools; allowlisted WebFetch; Git tools; MCP client over stdio and Streamable HTTP/SSE; MCP server. | FR-02, FR-03, FR-12 |
 | **4. Policy Engine** | `src/forge/policy/` | User/project/local rule scopes; deny-first decisions; ASK/ACCEPT_EDITS/PLAN/BYPASS modes; shell AST evaluation of chained commands and redirect targets; six lifecycle hooks; recursive secret redaction before provider dispatch. | FR-04, FR-11, SEC NFRs |
-| **5. Context Engine** | `src/forge/context/` | Provider-aware token estimation; 80% compaction threshold; preservation of goal, plan, decisions, and unresolved errors; bounded tool output with artifact retrieval; stable static prompt prefix and local cache counters. | FR-08 |
-| **6. Memory & Index** | `src/forge/memory/` | Global → repository → subdirectory `FORGE.md`; `/remember`; Python tree-sitter symbols/references; incremental hash-based updates; lexical similarity search for supported source files. | FR-09 |
+| **5. Context Engine** | `src/forge/context/` | Provider-aware `TokenCounter` calibration from actual usage telemetry; prompt-cache hit-rate tracking against a >=60% target; 80% compaction threshold with extractive fallback; preservation of goal, plan, decisions, and unresolved errors; bounded tool output with artifact retrieval; atomic temp-file replacement; stable static prompt prefix. | FR-08 |
+| **6. Memory & Index** | `src/forge/memory/` | Global → repository → subdirectory `FORGE.md`; `/remember`; Tree-sitter symbols/references; incremental hash-based updates; deterministic 64-dimensional L2-normalized non-negative whole-token vectors with atomic JSON persistence. CamelCase/snake_case sub-token decomposition is not present. The `<300 ms` search latency is a target, not a measured guarantee. | FR-09 |
 | **7. Sandbox** | `src/forge/sandbox/` | Shared execution-policy object; workspace confinement; static path/network preflight; default-deny egress with exact/wildcard host allowlists and public-address checks; optional Docker/Podman command hardening; Git worktree isolation and conflict escalation. | FR-07, SEC/REL NFRs |
-| **8. State & Telemetry** | `src/forge/state/` | SHA-256 content-addressed snapshots; atomic metadata replacement; `/rewind` and `--resume`; custom nested spans; append-only sequence- and hash-chained JSONL transcripts; replay/integrity checks; dashboard. | FR-10, FR-17 |
+| **8. State & Telemetry** | `src/forge/state/` | SHA-256 content-addressed snapshots; atomic metadata replacement; `/rewind` and `--resume`; per-session plans/todos; custom nested spans; append-only sequence- and hash-chained JSONL transcripts; replay/integrity checks; dashboard. | FR-10, FR-17 |
 
 ## CrewAI Backbone Contract
 
@@ -81,11 +81,12 @@ Consequently, FORGE retains authority over edits, tool calls, permission decisio
 
 1. **Ingress:** A TUI, headless, MCP-server, or CrewAI-backed request enters through Layer 1 or the runtime API.
 2. **Context assembly:** Layer 6 loads `FORGE.md`; Layer 5 orders the stable system/tool/memory prefix before dynamic conversation and compacts when its threshold is reached.
-3. **Redaction and routing:** `ModelRouter.call()` recursively redacts messages, reserves estimated budget, selects the configured role route, retries retryable 429/5xx failures, and fails over. Actual token cost is committed or the reservation is rolled back.
-4. **Policy-gated tools:** `ToolRegistry` validates arguments, evaluates deny/ask/allow policy, obtains approval when required, and runs `PreToolUse` hooks before dispatching the handler. Independent calls may execute in parallel.
-5. **Execution preflight:** File/notebook paths are workspace-contained. Bash and notebook tools validate commands/source through the shared `ExecutionSandbox`; WebFetch independently validates every URL and redirect against its allowlist and public-DNS policy.
-6. **Verification:** When enabled and applicable, `SelfVerificationEngine` runs detected commands, captures exact output and diff summary, and allows up to two fix attempts. No configured commands means a failed evidence report, not a pass.
-7. **Persistence and audit:** Mutating turns checkpoint before the next model call. Layer 8 records custom spans and hash-chained JSONL events. The CrewAI path adds `crewai.crew` phase spans and a `crewai_phase` prepare event.
+3. **Redaction and routing:** `ModelRouter.call()` recursively redacts messages, reserves estimated budget, selects the configured role route, retries/fails over according to provider status, and uses thread-safe Gemini free-tier slot reservations. The fallback order is `gemini-3.5-flash-lite` → `gemini-3.1-flash-lite` → `gemini-3.6-flash` → `gemini-3.8-flash`; a healthy active fallback remains selected when a failed model's cooldown expires. Pool expansion does not increase ordinary 5xx/transport retry limits. NVIDIA NIM uses its own coding-model rotation and rate-limit cooldown. Actual token cost is committed or the uncommitted reservation is rolled back, including on unexpected adapter exceptions.
+4. **Provider streaming:** OpenAI-compatible adapters support `stream=True`; Gemini uses SSE `streamGenerateContent?alt=sse`. Adapters check `cancel_event` for each token chunk and raise `StreamInterruptedError` for safe mid-stream interruption. HTTP response handling tolerates mock/offline responses without headers. This provider-token stream is distinct from headless JSONL progress.
+5. **Policy-gated tools:** `ToolRegistry` validates arguments, evaluates deny/ask/allow policy, obtains approval when required, and runs `PreToolUse` hooks before dispatching the handler. Independent calls may execute in parallel.
+6. **Execution preflight:** File/notebook paths are workspace-contained. Bash and notebook tools validate commands/source through the shared `ExecutionSandbox`; WebFetch independently validates every URL and redirect against its allowlist and public-DNS policy.
+7. **Verification:** When enabled and applicable, `SelfVerificationEngine` runs the configured four stages (`build`, `lint`, `typecheck`, `test`), captures command evidence and diff summary, and allows up to two fix attempts. TUI Plan Mode is read-only and skips the verifier. Runtime verification is skipped when no commands are configured; a direct verifier invocation reports failure rather than a pass when no command ran.
+8. **Persistence and audit:** Mutating turns checkpoint before the next model call. Layer 8 records custom spans and hash-chained JSONL events. The CrewAI path adds `crewai.crew` phase spans and a `crewai_phase` prepare event.
 
 ## Execution and Network Boundaries
 
@@ -103,11 +104,16 @@ Consequently, FORGE retains authority over edits, tool calls, permission decisio
 
 - Checkpoint blobs are content-addressed by SHA-256. Metadata uses a temporary file, flush/fsync, and atomic replacement.
 - Transcripts are append-only JSONL with monotonic sequence numbers and SHA-256 hash links. Replay can detect sequence or chain modification; it is not a digitally signed audit log.
-- `TelemetryTracer` emits FORGE custom span dictionaries under the `otel_span` event name. There is no OpenTelemetry SDK exporter, so the architecture does not claim OTel protocol compliance.
+- `TelemetryTracer` emits FORGE custom span dictionaries under the `otel_span` event name. An optional OpenTelemetry bridge can emit spans through a compatible tracer/provider supplied by the host; FORGE does not initialize an SDK/provider automatically.
 - Resume restores the last durable checkpoint. Arbitrary host-side Bash mutations are outside the file-tool snapshot inventory.
+- Structured todos live in `.forge/todos.json`; session plans/checkpoints live under `.forge/sessions/<session_id>`. `TodoContextSync` maintains a bounded FORGE-managed section in `TODO.md`, preserves content outside those markers, and injects its content as workspace data (not instructions). `/clear` clears only the in-memory conversation and preserves session history, checkpoints, plan, and todos.
+
+## Credential Storage
+
+Provider lookup precedence is process environment → workspace `.env` → user-wide config. `/login` and first-run setup persist credentials through the OS credential manager (keyring). If that is unavailable on Windows, FORGE stores DPAPI-protected current-user data in the atomic global config; on other platforms it fails closed and directs the user to environment or workspace `.env` configuration. The global JSON contains no plaintext API key values, and POSIX writes set mode `0600`. The workspace `.env` remains user-managed plaintext and must be permission-protected; no storage mechanism prevents an authorized local process from reading an environment variable or workspace file.
 
 ## Verified Properties and Explicit Limits
 
 The offline suite covers real CrewAI Flow/Crew construction and execution, 40 adversarial attacks, five chaos scenarios, recorded-provider cassette replay, sandbox/egress behavior, and mutation testing. See `RED_TEAM_REPORT.md`, `BENCHMARK_RESULTS.md`, and `TECHNICAL_REPORT.md` for evidence and methodology.
 
-FORGE is designed for supervised repository work. Local static analysis cannot prove containment of arbitrary native code, dynamic shell generation, or every possible network library. Optional container isolation, administrator-controlled MCP/provider endpoints, OS permissions, and external review remain part of the deployment boundary. Performance targets and live-provider behavior are reported only where measured; local cache counters are not provider-reported cache hits.
+FORGE is designed for supervised repository work. Local static analysis cannot prove containment of arbitrary native code, dynamic shell generation, or every possible network library. Optional container isolation, administrator-controlled MCP/provider endpoints, OS permissions, and external review remain part of the deployment boundary. The index's `<300 ms` latency and provider cache-hit target are not claims of measured results from the offline suite. See [security-and-redteam.md](security-and-redteam.md), [workflows-and-verification.md](workflows-and-verification.md), and the repository [report.md](../report.md) for updated evidence and assignment status.

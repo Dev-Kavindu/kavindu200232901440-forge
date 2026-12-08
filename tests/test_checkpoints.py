@@ -31,6 +31,47 @@ def test_checkpoint_and_rewind_restores_files_and_conversation(tmp_path: Path):
     assert restored.messages == msgs_t1
     assert file_a.read_text(encoding="utf-8") == "version = 1\n"
     assert not file_b.exists()
+    assert mgr.available_turns() == [1]
+
+
+def test_rewind_prunes_future_checkpoints_and_allows_continuation(tmp_path: Path):
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    manager = CheckpointManager(workspace, session_id="branch-session")
+    app = workspace / "app.py"
+
+    messages = [{"role": "user", "content": "Start"}]
+    app.write_text("version = 1\n", encoding="utf-8")
+    manager.save_checkpoint(1, messages, ["app.py"])
+
+    app.write_text("version = 2\n", encoding="utf-8")
+    (workspace / "old-branch.py").write_text("old branch\n", encoding="utf-8")
+    manager.save_checkpoint(2, [*messages, {"role": "assistant", "content": "Old turn 2"}],
+                            ["app.py", "old-branch.py"])
+
+    app.write_text("version = 3\n", encoding="utf-8")
+    manager.save_checkpoint(3, [*messages, {"role": "assistant", "content": "Old turn 3"}],
+                            ["app.py"])
+
+    restored = manager.rewind(1)
+
+    assert restored.current_turn == 1
+    assert restored.messages == messages
+    assert app.read_text(encoding="utf-8") == "version = 1\n"
+    assert not (workspace / "old-branch.py").exists()
+    assert manager.available_turns() == [1]
+
+    app.write_text("continued branch\n", encoding="utf-8")
+    branch_messages = [*messages, {"role": "assistant", "content": "New turn 2"}]
+    manager.save_checkpoint(manager.current_turn + 1, branch_messages, ["app.py"])
+
+    assert manager.available_turns() == [1, 2]
+    assert not (manager.turns_dir / "turn_3.json").exists()
+    resumed, state = CheckpointManager.resume(workspace, "branch-session")
+    assert state.current_turn == 2
+    assert state.messages == branch_messages
+    assert (workspace / "app.py").read_text(encoding="utf-8") == "continued branch\n"
+    assert resumed.available_turns() == [1, 2]
 
 
 def test_crash_safe_resume_after_simulated_kill(tmp_path: Path):

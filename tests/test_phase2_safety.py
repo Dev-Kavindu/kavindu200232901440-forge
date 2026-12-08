@@ -101,3 +101,22 @@ def test_loop_handoff_on_max_turns_reached(tmp_path: Path) -> None:
     assert result.stop_reason == "MAX_TURNS_EXCEEDED"
     assert result.touched_files == ["notes.txt"]
     assert "Modified files: notes.txt" in result.final_message
+
+
+def test_handoff_includes_actual_session_id():
+    loop = AgenticLoop(
+        model_fn=lambda messages, schemas: ModelTurnResponse(
+            content="Finished",
+            input_tokens=100,
+            output_tokens=100,
+        ),
+        registry=ToolRegistry(PermissionEngine(mode=PermissionMode.ASK)),
+        limits=LoopLimits(max_tokens=10),
+        session_id="resume-session-42",
+    )
+
+    result = loop.run("Continue work")
+
+    assert result.status == "limit_reached"
+    assert "Use --resume resume-session-42" in result.final_message
+    assert "<session_id>" not in result.final_message

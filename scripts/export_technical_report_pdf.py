@@ -1,4 +1,4 @@
-"""Render the concise FORGE technical report to a dependency-free text PDF."""
+"""Render the root assignment report to a dependency-free text PDF."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_SOURCE = ROOT / "docs" / "TECHNICAL_REPORT.md"
+DEFAULT_SOURCE = ROOT.parent / "report.md"
 DEFAULT_OUTPUT = ROOT / "docs" / "TECHNICAL_REPORT.pdf"
 DEFAULT_MAX_PAGES = 40
 PAGE_WIDTH = 595

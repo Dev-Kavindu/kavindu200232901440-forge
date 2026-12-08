@@ -7,7 +7,7 @@ import tempfile
 import os
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
-from typing import Literal, Optional
+from typing import Any, Callable, Literal, Optional
 from pydantic import BaseModel, Field
 from .base import ToolResult
 from forge.workspace import IGNORED_DIRECTORY_NAMES, WorkspaceRegistry
@@ -53,6 +53,7 @@ class SearchAndTodoToolSet:
         workspace_root: Path,
         todo_store_path: Optional[Path] = None,
         workspace_registry: WorkspaceRegistry | None = None,
+        todo_context_sync: Optional[Callable[[list[dict[str, Any]]], None]] = None,
     ) -> None:
         self.workspace_registry = workspace_registry or WorkspaceRegistry(workspace_root)
         self.workspace_root = self.workspace_registry.primary.path
@@ -64,16 +65,20 @@ class SearchAndTodoToolSet:
         if self.workspace_registry.exclusions.is_reference_tree(self.todo_store_path):
             raise PermissionError("Todo storage cannot use the excluded reference tree.")
         self._todo_lock = threading.Lock()
-        self._load_todos()
+        self.todo_context_sync = todo_context_sync
+        if self._load_todos() and self.todo_context_sync is not None:
+            self.todo_context_sync([todo.model_dump() for todo in self._todos])
 
-    def _load_todos(self) -> None:
+    def _load_todos(self) -> bool:
         if not self.todo_store_path.is_file():
-            return
+            return False
         try:
             payload = json.loads(self.todo_store_path.read_text(encoding="utf-8"))
             self._todos = [TodoItem.model_validate(item) for item in payload]
+            return True
         except (json.JSONDecodeError, OSError, ValueError):
             self._todos = []
+            return False
 
     def _atomic_write_todos(self) -> None:
         self.todo_store_path.parent.mkdir(parents=True, exist_ok=True)
@@ -327,6 +332,8 @@ class SearchAndTodoToolSet:
                 updated.append(todo)
             self._todos = updated
             self._atomic_write_todos()
+            if self.todo_context_sync is not None:
+                self.todo_context_sync([todo.model_dump() for todo in self._todos])
             return ToolResult(
                 ok=True,
                 output={"count": len(self._todos), "todos": [t.model_dump() for t in self._todos]},

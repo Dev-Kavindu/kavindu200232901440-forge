@@ -1,11 +1,12 @@
 import difflib
 import json
 import os
+import re
 import signal
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.keys import Keys
@@ -107,45 +108,66 @@ def run_onboarding_wizard(
     while True:
         try:
             choice = prompt.prompt(
-                "Select provider [1] Gemini Free Tier (recommended), [2] OpenAI Paid: "
+                "Select provider [1] Gemini Free Tier (recommended), [2] OpenAI Paid, "
+                "[3] NVIDIA NIM: "
             ).strip()
         except (EOFError, KeyboardInterrupt):
             raise RuntimeError("Onboarding cancelled.")
-        if choice in ("", "1"):
-            provider = "gemini"
+        provider = {
+            "": "gemini",
+            "1": "gemini",
+            "2": "openai",
+            "3": "nvidia",
+        }.get(choice)
+        if provider:
             break
-        if choice == "2":
-            provider = "openai"
-            break
-        output.print("[yellow]Enter 1 or 2.[/yellow]")
+        output.print("[yellow]Enter 1, 2, or 3.[/yellow]")
 
-    hint = "https://aistudio.google.com/app/apikey" if provider == "gemini" else "https://platform.openai.com/api-keys"
+    hints = {
+        "gemini": "[https://aistudio.google.com/app/apikey](https://aistudio.google.com/app/apikey)",
+        "openai": "[https://platform.openai.com/api-keys](https://platform.openai.com/api-keys)",
+        "nvidia": "[https://build.nvidia.com/](https://build.nvidia.com/)",
+    }
+    hint = hints[provider]
     output.print(f"Get a key: {hint}")
+    provider_label = "NVIDIA NIM" if provider == "nvidia" else provider.title()
     while True:
         try:
-            api_key = _masked_prompt(prompt, f"{provider.title()} API key: ")
+            api_key = _masked_prompt(prompt, f"{provider_label} API key: ")
         except (EOFError, KeyboardInterrupt):
             raise RuntimeError("Onboarding cancelled.")
         if api_key:
             break
         output.print("[yellow]API key cannot be empty.[/yellow]")
 
-    if provider == "gemini":
-        models = [
+    provider_models = {
+        "gemini": [
             "gemini-3.8-flash",
             "gemini-3.6-flash",
             "gemini-3.5-flash-lite",
             "gemini-3.1-flash-lite",
-        ]
-        recommended = "gemini-3.8-flash"
-    else:
-        models = [
+        ],
+        "openai": [
             "gpt-6.2-sol",
             "gpt-6.2-astra",
             "gpt-6.1-terra",
             "gpt-6-luna",
-        ]
-        recommended = "gpt-6.2-sol"
+        ],
+        "nvidia": list(ForgeRuntime.AVAILABLE_MODELS["nvidia"]),
+    }
+    recommendations = {
+        "gemini": "gemini-3.8-flash",
+        "openai": "gpt-6.2-sol",
+        "nvidia": "qwen/qwen3-coder-480b-a35b-instruct",
+    }
+    models = provider_models[provider]
+    saved_config = store.load()
+    recommended = (
+        saved_config.default_model
+        if saved_config.default_provider == provider
+        and saved_config.default_model in models
+        else recommendations[provider]
+    )
 
     table = Table(title="Choose a default model", show_header=True, header_style="bold cyan")
     table.add_column("No.")
@@ -225,6 +247,7 @@ class ForgeInteractiveTUI:
         self.previous_permission_mode = runtime.permissions.mode
         self.plan_mode = runtime.permissions.mode == PermissionMode.PLAN
         self.pending_plan: Optional[ExecutionPlan] = None
+        self._pending_phase_id: Optional[str] = None
         self._active_status: Optional[Any] = None
         self._active_loop: Optional[Any] = None
         self._interrupt_requested = False
@@ -318,12 +341,16 @@ class ForgeInteractiveTUI:
         table.add_column("Description")
         table.add_row("/help", "Show available commands")
         table.add_row("/plan", "Toggle read-only Plan Mode")
-        table.add_row("/rewind [turn]", "Rewind to a checkpoint turn")
-        table.add_row("/remember <note>", "Save a repository memory note")
+        table.add_row("/phase [id]", "Show phase status or execute a plan phase")
+        table.add_row("/rewind [turn|select]", "Step back one checkpoint, choose a turn, or select explicitly")
+        table.add_row(
+            "/remember [--scope repo|global|subdirectory] [--path DIR] <note>",
+            "Save scoped FORGE memory (repository by default)",
+        )
         table.add_row("/cost", "Display tokens and USD spend")
         table.add_row("/model [provider:model]", "Display or switch the active model")
         table.add_row("/login, /keys", "Add or update a provider API key")
-        table.add_row("/clear", "Clear the conversation context")
+        table.add_row("/clear", "Clear in-memory conversation; preserve session history and todos")
         table.add_row("/exit, /quit", "Exit FORGE")
         for name in self.slash_commands.list_commands():
             table.add_row(f"/{name}", "Run a custom project slash command")
@@ -339,19 +366,31 @@ class ForgeInteractiveTUI:
         table.add_column("Provider")
         table.add_row("1", "Google Gemini")
         table.add_row("2", "OpenAI")
+        table.add_row("3", "NVIDIA NIM")
         self.console.print(table)
         try:
-            choice = self.prompt.prompt("Select provider [1/2]: ").strip()
+            choice = self.prompt.prompt("Select provider [1/2/3]: ").strip()
         except (EOFError, KeyboardInterrupt):
             return
-        provider = "gemini" if choice in ("", "1") else "openai" if choice == "2" else None
+        provider = {
+            "": "gemini",
+            "1": "gemini",
+            "2": "openai",
+            "3": "nvidia",
+        }.get(choice)
         if provider is None:
-            self.console.print("[yellow]Enter 1 or 2.[/yellow]")
+            self.console.print("[yellow]Enter 1, 2, or 3.[/yellow]")
             return
-        hint = "https://aistudio.google.com/app/apikey" if provider == "gemini" else "https://platform.openai.com/api-keys"
+        hints = {
+            "gemini": "[https://aistudio.google.com/app/apikey](https://aistudio.google.com/app/apikey)",
+            "openai": "[https://platform.openai.com/api-keys](https://platform.openai.com/api-keys)",
+            "nvidia": "[https://build.nvidia.com/](https://build.nvidia.com/)",
+        }
+        hint = hints[provider]
         self.console.print(f"Get a key: {hint}")
+        provider_label = "NVIDIA NIM" if provider == "nvidia" else provider.title()
         try:
-            api_key = _masked_prompt(self.prompt, f"{provider.title()} API key: ")
+            api_key = _masked_prompt(self.prompt, f"{provider_label} API key: ")
         except (EOFError, KeyboardInterrupt):
             return
         if not api_key:
@@ -426,33 +465,86 @@ class ForgeInteractiveTUI:
         self.console.print(table)
 
     def remember(self, arguments: str) -> None:
-        note = arguments.strip()
-        if not note:
-            self.console.print("[yellow]/remember requires a note[/yellow]")
+        usage = (
+            "Usage: /remember [--scope repo|global|subdirectory] "
+            "[--path DIR] <note>"
+        )
+        remaining = arguments.strip()
+        if not remaining:
+            self.console.print(f"[yellow]{usage}[/yellow]")
             return
-        path = self.runtime.memory.remember(note, scope="repo")
+
+        scope: Literal["repo", "global", "subdir"] = "repo"
+        subdir: Optional[Path] = None
+        if remaining == "--global" or remaining.startswith("--global "):
+            scope = "global"
+            remaining = remaining[len("--global"):].strip()
+        elif remaining == "--scope" or remaining.startswith("--scope "):
+            requested_scope, separator, remaining = remaining[len("--scope"):].strip().partition(" ")
+            if not separator or requested_scope not in {"repo", "global", "subdir", "subdirectory"}:
+                self.console.print(f"[yellow]{usage}[/yellow]")
+                return
+            if requested_scope in {"subdir", "subdirectory"}:
+                scope = "subdir"
+            elif requested_scope == "global":
+                scope = "global"
+            else:
+                scope = "repo"
+            remaining = remaining.strip()
+
+        if scope == "subdir":
+            match = re.match(
+                r"""^--path\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s+(.+)$""",
+                remaining,
+            )
+            if match is None:
+                self.console.print(f"[yellow]{usage}[/yellow]")
+                return
+            subdir = Path(match.group(1) or match.group(2) or match.group(3))
+            remaining = match.group(4).strip()
+        elif remaining.startswith("--path "):
+            self.console.print(f"[yellow]{usage}[/yellow]")
+            return
+
+        if not remaining:
+            self.console.print(f"[yellow]{usage}[/yellow]")
+            return
+
+        try:
+            path = self.runtime.memory.remember(
+                remaining,
+                scope=scope,
+                subdir=subdir,
+            )
+        except ValueError as err:
+            self.console.print(f"[yellow]Unable to save memory: {err}[/yellow]")
+            return
         self.console.print(Panel(f"Saved memory note to {path}", title="Memory", border_style="green"))
 
     def rewind(self, arguments: str) -> bool:
-        turns_dir = self.runtime.checkpoints.turns_dir
-        available = sorted(
-            int(path.stem.split("_", 1)[1])
-            for path in turns_dir.glob("turn_*.json")
-            if "_" in path.stem and path.stem.split("_", 1)[1].isdigit()
-        )
+        checkpoints = self.runtime.checkpoints
+        available = checkpoints.available_turns()
         if not available:
             self.console.print("[yellow]No checkpoints are available to rewind.[/yellow]")
             return True
-        if arguments.strip():
-            try:
-                target = int(arguments.strip())
-            except ValueError:
-                self.console.print("[yellow]Checkpoint turn must be an integer.[/yellow]")
+        selector = arguments.strip()
+        earlier_turns = [turn for turn in available if turn < checkpoints.current_turn]
+        if not selector:
+            if not earlier_turns:
+                self.console.print(
+                    f"[yellow]No earlier checkpoint is available before turn {checkpoints.current_turn}.[/yellow]"
+                )
                 return True
-        else:
+            target = max(earlier_turns)
+        elif selector.casefold() in {"select", "choose"}:
+            if not earlier_turns:
+                self.console.print(
+                    f"[yellow]No earlier checkpoint is available before turn {checkpoints.current_turn}.[/yellow]"
+                )
+                return True
             table = Table(title="Available Checkpoints")
             table.add_column("Turn", style="cyan")
-            for turn in available:
+            for turn in earlier_turns:
                 table.add_row(str(turn))
             self.console.print(table)
             try:
@@ -460,12 +552,20 @@ class ForgeInteractiveTUI:
                 target = int(answer)
             except (EOFError, KeyboardInterrupt, ValueError):
                 return True
-        if target not in available:
-            self.console.print(f"[yellow]Checkpoint turn {target} is not available.[/yellow]")
+        else:
+            try:
+                target = int(selector)
+            except ValueError:
+                self.console.print("[yellow]Checkpoint turn must be an integer.[/yellow]")
+                return True
+        if target not in earlier_turns:
+            self.console.print(f"[yellow]Checkpoint turn {target} is not an earlier checkpoint.[/yellow]")
             return True
         try:
-            state = self.runtime.checkpoints.rewind(target)
+            state = self.runtime.rewind(target)
             self.messages = [dict(message) for message in state.messages]
+            self.pending_plan = None
+            self._pending_phase_id = None
             self.console.print(Panel(f"Rewound to checkpoint turn {target}", title="Rewind", border_style="green"))
         except (FileNotFoundError, PermissionError, OSError, ValueError) as error:
             self.console.print(Panel(str(error), title="Rewind Failed", border_style="red"))
@@ -473,10 +573,13 @@ class ForgeInteractiveTUI:
 
     def show_plan(self, plan: ExecutionPlan) -> None:
         table = Table(title="Proposed Execution Plan", show_header=True, header_style="bold cyan")
+        table.add_column("Phase")
         table.add_column("Step")
         table.add_column("Description")
-        for step in plan.steps:
-            table.add_row(escape(step.id), escape(step.description))
+        for index, phase in enumerate(plan.phases, start=1):
+            phase_label = str(phase.number or index)
+            for step in phase.steps:
+                table.add_row(escape(phase_label), escape(step.id), escape(step.description))
         self.console.print(Panel(escape(plan.summary), title="Plan Summary", border_style="magenta"))
         self.console.print(table)
 
@@ -491,6 +594,97 @@ class ForgeInteractiveTUI:
         for todo in todos:
             table.add_row(escape(todo.id), escape(todo.status), escape(todo.content))
         self.console.print(table)
+
+    def show_phase_status(self) -> None:
+        plan = self.runtime.plan_controller.active_plan
+        if plan is None:
+            self.console.print("[yellow]No approved plan is available.[/yellow]")
+            return
+        table = Table(title="Plan Phase Status", show_header=True, header_style="bold cyan")
+        table.add_column("Phase")
+        table.add_column("Title")
+        table.add_column("Status")
+        for index, phase in enumerate(plan.phases, start=1):
+            table.add_row(
+                str(phase.number or index),
+                escape(phase.title),
+                self.runtime.plan_controller.phase_status(phase.id),
+            )
+        self.console.print(table)
+
+    def prepare_phase_execution(self, selector: str) -> Optional[str]:
+        plan = self.runtime.plan_controller.active_plan
+        if plan is None:
+            self.console.print("[yellow]Capture and approve a plan before executing a phase.[/yellow]")
+            return None
+        if self.plan_mode or self.runtime.permissions.mode == PermissionMode.PLAN:
+            self.console.print("[yellow]Approve the plan and exit Plan Mode before phase execution.[/yellow]")
+            return None
+
+        normalized = selector.strip().casefold().removeprefix("phase").strip().rstrip(".")
+        selected = None
+        selected_number = 0
+        for index, phase in enumerate(plan.phases, start=1):
+            number = phase.number or index
+            if normalized in {
+                phase.id.casefold(),
+                str(number).casefold(),
+                f"phase {number}".casefold(),
+            }:
+                selected = phase
+                selected_number = number
+                break
+        if selected is None:
+            self.console.print(f"[yellow]Phase '{selector}' was not found in the approved plan.[/yellow]")
+            return None
+        if self.runtime.plan_controller.phase_status(selected.id) == "completed":
+            self.console.print(f"[yellow]Phase {selected_number} is already completed.[/yellow]")
+            return None
+
+        self.runtime.plan_controller.set_phase_status(selected.id, "in_progress")
+        self._pending_phase_id = selected.id
+        phase_steps = "\n".join(f"- {step.description}" for step in selected.steps)
+        return (
+            f"Execute only Phase {selected_number}: {selected.title}.\n"
+            f"Overall goal: {plan.goal}\n"
+            f"Plan summary: {plan.summary}\n"
+            f"Steps for this phase:\n{phase_steps}\n"
+            "Carry out these steps now using workspace tools where needed: inspect and edit "
+            "files, then run relevant focused checks. Do not produce another plan or merely "
+            "restate the summary. Do not execute steps from other phases. Finish by reporting "
+            "concrete actions, files changed, and verification results."
+        )
+
+    def finish_phase_execution(self, status: str) -> None:
+        phase_id = self._pending_phase_id
+        if phase_id is None:
+            return
+        final_status = "completed" if status == "completed" else "in_progress"
+        self.runtime.plan_controller.set_phase_status(phase_id, final_status)
+        self.runtime.sync_plan_checkpoint()
+        if final_status == "in_progress":
+            plan = self.runtime.plan_controller.active_plan
+            number = phase_id
+            if plan is not None:
+                number = str(
+                    next(
+                        (
+                            phase.number or index
+                            for index, phase in enumerate(plan.phases, start=1)
+                            if phase.id == phase_id
+                        ),
+                        phase_id,
+                    )
+                )
+            self.console.print(
+                Panel(
+                    f"Phase {number} remains in progress. Resume with "
+                    f"`forge --resume {self.runtime.session_id}`, then run `/phase {number}`.",
+                    title="Phase Resume",
+                    border_style="yellow",
+                )
+            )
+        self._pending_phase_id = None
 
     def _review_plan_callback(self, plan: ExecutionPlan) -> Optional[PlanReviewResult]:
         self.show_plan(plan)
@@ -532,7 +726,9 @@ class ForgeInteractiveTUI:
         self.plan_mode = False
         self.runtime.approval_callback = self.approval_callback
         action = "edited" if result.action == PlanAction.EDIT else "approved"
-        self.console.print(f"[green]Plan {action}. Execution tools are unlocked.[/green]")
+        self.console.print(
+            f"[green]Plan {action}. Execution tools are unlocked and TODO.md synced.[/green]"
+        )
         self.show_todos()
 
     def review_generated_plan(self, content: str) -> None:
@@ -578,7 +774,14 @@ class ForgeInteractiveTUI:
 
     def clear(self) -> None:
         self.messages = []
-        self.console.print(Panel("Conversation context cleared.", title="Clear", border_style="green"))
+        self.console.print(
+            Panel(
+                "The next prompt starts with fresh in-memory conversation context. "
+                "This session's checkpoints, plan, and todos are preserved.",
+                title="Conversation Context Cleared",
+                border_style="green",
+            )
+        )
 
     def handle_slash_command(self, text: str) -> tuple[bool, Optional[str]]:
         """Return (continue_running, prompt_to_submit)."""
@@ -610,6 +813,20 @@ class ForgeInteractiveTUI:
         if stripped == "/plan":
             self.toggle_plan()
             return True, None
+        if stripped == "/phase":
+            self.show_phase_status()
+            return True, None
+        if stripped.startswith("/phase "):
+            selector = stripped[len("/phase"):].strip()
+            if selector.casefold() == "status":
+                self.show_phase_status()
+                return True, None
+            if selector.casefold().startswith("execute "):
+                selector = selector[len("execute "):].strip()
+            return True, self.prepare_phase_execution(selector)
+        match = re.fullmatch(r"execute\s+phase\s+(.+)", stripped, flags=re.IGNORECASE)
+        if match:
+            return True, self.prepare_phase_execution(match.group(1))
         if stripped in ("/exit", "/quit"):
             return False, None
 
@@ -847,11 +1064,20 @@ class ForgeInteractiveTUI:
         self._start_interrupt_listener()
         try:
             with status:
-                return loop.run(
+                checkpoint_turn_before = self.runtime.checkpoints.current_turn
+                result = loop.run(
                     user_goal=prompt,
                     initial_messages=self.messages or None,
                     cancel_event=self.cancel_event,
                 )
+                result = self.runtime.verify_result(
+                    result,
+                    loop,
+                    auto_verify=False if self.plan_mode else None,
+                    cancel_event=self.cancel_event,
+                )
+                self.runtime.ensure_result_checkpoint(result, checkpoint_turn_before)
+                return result
         finally:
             self._stop_interrupt_listener()
             if self._interrupt_cleanup_thread is not None:
@@ -886,6 +1112,12 @@ class ForgeInteractiveTUI:
                 result = self.run_loop(prompt_to_submit)
                 self.messages = [dict(message) for message in result.messages]
                 self.render_result(result, start_index=prev_len)
+                was_phase_run = self._pending_phase_id is not None
+                self.finish_phase_execution(result.status)
+                if not self.plan_mode and result.status == "completed" and not was_phase_run:
+                    if self.runtime.plan_controller.mark_all_completed():
+                        self.runtime.sync_plan_checkpoint()
+                        self.console.print("[dim]Updated TODO.md tasks to completed.[/dim]")
                 if self.plan_mode and result.status == "completed":
                     self.review_generated_plan(result.final_message)
                 if result.status == "limit_reached":
@@ -893,7 +1125,9 @@ class ForgeInteractiveTUI:
                 elif result.status == "interrupted":
                     self.console.print("[yellow]Execution interrupted.[/yellow]")
             except PermissionError as error:
+                self.finish_phase_execution("failed")
                 self.console.print(Panel(str(error), title="Policy Blocked", border_style="red"))
             except Exception as error:
+                self.finish_phase_execution("failed")
                 self.console.print(Panel(str(error), title="Runtime Error", border_style="red"))
         return 0

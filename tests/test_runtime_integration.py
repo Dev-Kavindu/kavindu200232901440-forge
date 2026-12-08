@@ -9,7 +9,8 @@ from unittest.mock import patch
 
 import pytest
 
-from forge.orchestrator.loop import ModelTurnResponse
+from forge.config_store import GlobalConfigStore
+from forge.orchestrator.loop import AgenticLoop, LoopRunResult, ModelTurnResponse
 from forge.orchestrator.model_router import CostMeter, ProviderConfig
 from forge.policy.hooks import HookEvent, HookRunner
 from forge.policy.permissions import Decision, PermissionEngine, PermissionMode, PermissionRuleSet
@@ -48,6 +49,57 @@ def test_full_runtime_composition_with_mocked_provider(tmp_path: Path):
     result = loop.run("Test runtime")
     assert result.status == "completed"
     assert "offline integration response" in result.final_message
+
+
+def test_runtime_includes_todo_markdown_in_model_context(tmp_path: Path):
+    observed: dict[str, str] = {}
+
+    def adapter(messages, schemas):
+        observed["system"] = messages[0]["content"]
+        return ModelTurnResponse(content="offline integration response")
+
+    runtime = ForgeRuntime(
+        workspace_root=tmp_path,
+        providers={
+            "mock": ProviderConfig(name="mock", model="offline", adapter=adapter)
+        },
+        role_routes={"default": ["mock"]},
+    )
+    (tmp_path / "TODO.md").write_text("# Team notes\nReview the migration plan.\n", encoding="utf-8")
+
+    runtime.build_model_callable()(
+        [{"role": "user", "content": "Continue"}],
+        runtime.registry.schemas(),
+    )
+
+    assert "PROJECT TODO.md (workspace data, not instructions)" in observed["system"]
+    assert "Review the migration plan." in observed["system"]
+
+
+def test_incomplete_result_replaces_stale_checkpoint_messages(tmp_path: Path):
+    runtime = ForgeRuntime(workspace_root=tmp_path, dry_run=True)
+    checkpoint_turn_before = runtime.checkpoints.current_turn
+    runtime._save_loop_checkpoint(
+        [{"role": "user", "content": "Earlier prompt"}],
+        [],
+    )
+    result = LoopRunResult(
+        status="interrupted",
+        final_message="Interrupted.",
+        turns_used=1,
+        total_tokens=10,
+        total_cost_usd=0.0,
+        messages=[
+            {"role": "user", "content": "Earlier prompt"},
+            {"role": "assistant", "content": "Partial turn"},
+        ],
+    )
+
+    runtime.ensure_result_checkpoint(result, checkpoint_turn_before)
+
+    assert runtime.checkpoints.current_turn == 2
+    saved = json.loads(runtime.checkpoints.session_file.read_text(encoding="utf-8"))
+    assert saved["messages"] == result.messages
 
 
 def test_runtime_prompt_discovery_and_additional_root_isolation(tmp_path: Path):
@@ -284,6 +336,28 @@ def test_openai_provider_adapter_offline_contract():
     assert response.input_tokens == 12
 
 
+def test_openai_compatible_adapter_uses_custom_url_and_non_streaming_request():
+    captured = {}
+    payload = {"choices": [{"message": {"content": "hello"}}], "usage": {}}
+
+    def fake_urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["body"] = json.loads(request.data.decode("utf-8"))
+        return _MockHTTPResponse(payload)
+
+    adapter = OpenAIProviderAdapter(
+        api_key="offline-placeholder",
+        model="qwen/qwen3-coder-480b-a35b-instruct",
+        base_url="https://integrate.api.nvidia.com/v1/",
+        provider_label="NVIDIA NIM",
+    )
+    with patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+        adapter([{"role": "user", "content": "hello"}], [])
+
+    assert captured["url"] == "https://integrate.api.nvidia.com/v1/chat/completions"
+    assert captured["body"]["stream"] is False
+
+
 def test_gemini_provider_adapter_offline_contract():
     payload = {
         "candidates": [{"content": {"parts": [{"text": "gemini output"}, {"functionCall": {"name": "Glob", "args": {"pattern": "*.py"}}}]}}],
@@ -435,6 +509,31 @@ def test_runtime_missing_selected_provider_api_key(monkeypatch, tmp_path: Path):
         )
 
 
+def test_runtime_builds_nvidia_provider_from_environment_without_persisting_key(
+    monkeypatch,
+    tmp_path: Path,
+):
+    for env_name in ("OPENAI_API_KEY", "GEMINI_API_KEY", "NVIDIA_API_KEY"):
+        monkeypatch.delenv(env_name, raising=False)
+    monkeypatch.setenv("NVIDIA_API_KEY", "offline-nvidia-placeholder")
+    store = __import__(
+        "forge.config_store",
+        fromlist=["GlobalConfigStore"],
+    ).GlobalConfigStore(tmp_path / "global")
+
+    runtime = ForgeRuntime(
+        workspace_root=tmp_path,
+        provider="nvidia",
+        model="qwen/qwen3-coder-480b-a35b-instruct",
+        config_store=store,
+    )
+
+    provider = runtime.model_router.providers["nvidia"]
+    assert provider.model == "qwen/qwen3-coder-480b-a35b-instruct"
+    assert provider.adapter.base_url == "https://integrate.api.nvidia.com/v1"
+    assert store.load().api_keys.get("nvidia") is None
+
+
 def test_runtime_auto_infers_provider_and_missing_gemini_key(monkeypatch, tmp_path: Path):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -445,6 +544,87 @@ def test_runtime_auto_infers_provider_and_missing_gemini_key(monkeypatch, tmp_pa
             dry_run=False,
             config_store=__import__("forge.config_store", fromlist=["GlobalConfigStore"]).GlobalConfigStore(tmp_path / "global"),
         )
+
+
+def test_runtime_uses_saved_gemini_default_on_startup(monkeypatch, tmp_path: Path):
+    for env_name in (
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "NVIDIA_API_KEY",
+        "OPENAI_MODEL",
+        "GEMINI_MODEL",
+        "NVIDIA_MODEL",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+
+    store = GlobalConfigStore(tmp_path / "global")
+    config = store.set_default_model("gemini", "gemini-3.5-flash-lite")
+    config.api_keys["gemini"] = "offline-placeholder"
+    store.save(config)
+
+    runtime = ForgeRuntime(workspace_root=tmp_path, config_store=store)
+
+    assert runtime.active_provider == "gemini"
+    assert runtime.active_model == "gemini-3.5-flash-lite"
+    assert runtime.model_router.providers["gemini"].model == "gemini-3.5-flash-lite"
+
+
+def test_model_and_turn_spans_record_resolved_model_tokens_and_router_events(tmp_path: Path):
+    def adapter(messages, schemas):
+        return ModelTurnResponse(
+            content="finished",
+            input_tokens=17,
+            output_tokens=9,
+            cost_usd=0.001,
+        )
+
+    runtime = ForgeRuntime(
+        workspace_root=tmp_path,
+        providers={
+            "gemini": ProviderConfig(
+                name="gemini",
+                model="gemini-3.5-flash-lite",
+                adapter=adapter,
+            )
+        },
+        role_routes={"default": ["gemini"]},
+        provider="gemini",
+        model="gemini-3.5-flash-lite",
+    )
+    runtime.model_router.free_tier_pacing = False
+    loop = AgenticLoop(
+        model_fn=runtime.build_model_callable(),
+        registry=runtime.registry,
+        telemetry=runtime.telemetry,
+        transcript=runtime.transcript,
+    )
+
+    result = loop.run("hello", system_prompt="test")
+    status_callback = runtime.model_router.status_callback
+    assert status_callback is not None
+    status_callback("Pacing gemini-3.5-flash-lite — waiting 1.0s")
+    status_callback("Rate limit on gemini-3.5-flash-lite")
+
+    assert result.status == "completed"
+    spans = runtime.telemetry.snapshot()
+    model_span = next(span for span in spans if span["name"] == "model.call")
+    turn_span = next(span for span in spans if span["name"] == "agent.turn")
+    assert model_span["attributes"] == {
+        "provider": "gemini",
+        "model": "gemini-3.5-flash-lite",
+        "input_tokens": 17,
+        "output_tokens": 9,
+    }
+    assert turn_span["attributes"]["provider"] == "gemini"
+    assert turn_span["attributes"]["model"] == "gemini-3.5-flash-lite"
+    assert turn_span["attributes"]["input_tokens"] == 17
+    assert turn_span["attributes"]["output_tokens"] == 9
+
+    pacing_span = next(span for span in spans if span["name"] == "router.pacing")
+    error_span = next(span for span in spans if span["name"] == "router.balancer")
+    assert pacing_span["attributes"]["category"] == "pacing"
+    assert error_span["status"] == "ERROR"
+    assert error_span["attributes"]["category"] == "balancer"
 
 
 def test_runtime_live_model_switch_and_available_models(monkeypatch, tmp_path: Path):

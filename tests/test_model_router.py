@@ -9,6 +9,7 @@ from forge.orchestrator.model_router import (
     ProviderConfig,
     ProviderError,
     GEMINI_FREE_TIER_MODELS,
+    NVIDIA_CODING_MODELS,
 )
 from forge.orchestrator.subagents import SubagentScheduler, SubagentSpec, SubagentTask
 from forge.policy.permissions import PermissionEngine, PermissionMode
@@ -47,7 +48,7 @@ def test_router_retries_429_with_backoff_and_fails_over():
     used_provider, resp = router.call("implementer", [{"role": "user", "content": "Hi"}], [])
     assert used_provider == "openai"
     assert resp.content == "Handled by OpenAI fallback"
-    assert primary_attempts["n"] == 3  # 1 initial + 2 retries
+    assert primary_attempts["n"] == len(GEMINI_FREE_TIER_MODELS)
     assert len(sleep_calls) == 0
     assert "openai: $0.0200" in router.cost_meter.format_report()
 
@@ -166,6 +167,38 @@ def test_router_reports_last_transient_error_after_retry_exhaustion():
     with pytest.raises(RuntimeError, match="transport timed out"):
         router.call("default", [{"role": "user", "content": "work"}], [])
     assert router.cost_meter.reserved_usd == 0.0
+
+
+def test_router_releases_budget_reservation_after_unexpected_adapter_exception():
+    attempts = {"count": 0}
+    meter = CostMeter()
+
+    def adapter(messages, schemas):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise ValueError("unexpected adapter failure")
+        return ModelTurnResponse(content="recovered")
+
+    router = ModelRouter(
+        providers={
+            "primary": ProviderConfig(
+                name="primary",
+                model="primary-model",
+                adapter=adapter,
+            ),
+        },
+        role_routes={"default": ["primary"]},
+        cost_meter=meter,
+        free_tier_pacing=False,
+    )
+
+    with pytest.raises(ValueError, match="unexpected adapter failure"):
+        router.call("default", [{"role": "user", "content": "work"}], [])
+
+    assert meter.reserved_usd == 0.0
+    _, response = router.call("default", [{"role": "user", "content": "work"}], [])
+    assert response.content == "recovered"
+    assert meter.reserved_usd == 0.0
 
 
 def test_router_enforces_hard_budget_cap():
@@ -341,6 +374,78 @@ def test_free_tier_rotation_429_sequence():
     assert attempts["gemini"] == 4
     assert sleeps == []
     assert any("failing over" in status.lower() for status in statuses)
+
+
+def test_nvidia_model_stays_sticky_across_successful_calls_without_gemini_pacing():
+    class ModelRecordingAdapter:
+        def __init__(self, model):
+            self.model = model
+            self.calls = []
+
+        def __call__(self, messages, schemas):
+            self.calls.append(self.model)
+            return ModelTurnResponse(content=self.model)
+
+    adapter = ModelRecordingAdapter(NVIDIA_CODING_MODELS[0])
+    router = ModelRouter(
+        providers={
+            "nvidia": ProviderConfig(
+                name="nvidia",
+                model=NVIDIA_CODING_MODELS[0],
+                adapter=adapter,
+            )
+        },
+        role_routes={"default": ["nvidia"]},
+        free_tier_pacing=True,
+        min_request_interval_sec=4.0,
+        sleep_fn=lambda seconds: pytest.fail("NVIDIA models must not use Gemini pacing"),
+    )
+
+    for _ in range(3):
+        router.call("default", [{"role": "user", "content": "work"}], [])
+
+    assert adapter.calls == [NVIDIA_CODING_MODELS[0]] * 3
+
+
+def test_nvidia_429_cools_down_model_and_retries_with_next_model():
+    clock = FakeClock()
+    calls = []
+
+    class RateLimitOnceAdapter:
+        def __init__(self, model):
+            self.model = model
+
+        def __call__(self, messages, schemas):
+            calls.append(self.model)
+            if self.model == NVIDIA_CODING_MODELS[0]:
+                raise ProviderError("RPM limit", status_code=429)
+            return ModelTurnResponse(content="recovered")
+
+    adapter = RateLimitOnceAdapter(NVIDIA_CODING_MODELS[0])
+    router = ModelRouter(
+        providers={
+            "nvidia": ProviderConfig(
+                name="nvidia",
+                model=NVIDIA_CODING_MODELS[0],
+                adapter=adapter,
+            )
+        },
+        role_routes={"default": ["nvidia"]},
+        free_tier_pacing=False,
+        clock=clock,
+        sleep_fn=lambda seconds: None,
+    )
+
+    provider, response = router.call(
+        "default",
+        [{"role": "user", "content": "work"}],
+        [],
+    )
+
+    assert provider == "nvidia"
+    assert response.content == "recovered"
+    assert calls == NVIDIA_CODING_MODELS[:2]
+    assert router._cooldown_remaining(NVIDIA_CODING_MODELS[0]) == 60.0
 
 
 @pytest.mark.parametrize("status_code", [429, 503], ids=["rate-limit", "server-error"])
@@ -526,6 +631,96 @@ def test_all_free_tier_models_wait_for_shortest_cooldown():
     assert sleeps == [10.0]
 
 
+def test_gemini_503_on_last_model_waits_and_wraps_to_first_available():
+    clock = FakeClock()
+    calls = []
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock.now += seconds
+
+    class RecordingAdapter:
+        model = "gemini-3.8-flash"
+
+        def __call__(self, messages, schemas):
+            calls.append(self.model)
+            if self.model == "gemini-3.8-flash":
+                raise ProviderError("Temporary server error", status_code=503)
+            return ModelTurnResponse(content=f"recovered with {self.model}")
+
+    adapter = RecordingAdapter()
+    router = ModelRouter(
+        providers={
+            "gemini": ProviderConfig(
+                name="gemini",
+                model="gemini-3.8-flash",
+                adapter=adapter,
+            )
+        },
+        role_routes={"default": ["gemini"]},
+        max_retries=3,
+        base_delay_sec=0.0,
+        free_tier_pacing=False,
+        clock=clock,
+        sleep_fn=sleep,
+        random_fn=lambda low, high: 0.0,
+    )
+    router._mark_gemini_cooldown("gemini-3.5-flash-lite", retry_after=5)
+    router._mark_gemini_cooldown("gemini-3.1-flash-lite", retry_after=10)
+    router._mark_gemini_cooldown("gemini-3.6-flash", retry_after=20)
+
+    provider, response = router.call(
+        "default",
+        [{"role": "user", "content": "continue"}],
+        [],
+    )
+
+    assert provider == "gemini"
+    assert response.content == "recovered with gemini-3.5-flash-lite"
+    assert calls == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+    assert sleeps == [5.0]
+
+
+def test_gemini_full_cooldown_wait_is_bounded_to_15_seconds():
+    clock = FakeClock()
+    calls = []
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock.now += seconds
+
+    def unavailable(messages, schemas):
+        calls.append("gemini-3.8-flash")
+        raise ProviderError("Temporary server error", status_code=503)
+
+    router = ModelRouter(
+        providers={
+            "gemini": ProviderConfig(
+                name="gemini",
+                model="gemini-3.8-flash",
+                adapter=unavailable,
+            )
+        },
+        role_routes={"default": ["gemini"]},
+        max_retries=4,
+        free_tier_pacing=False,
+        clock=clock,
+        sleep_fn=sleep,
+    )
+    router._mark_gemini_cooldown("gemini-3.5-flash-lite", retry_after=20)
+    router._mark_gemini_cooldown("gemini-3.1-flash-lite", retry_after=25)
+    router._mark_gemini_cooldown("gemini-3.6-flash", retry_after=30)
+
+    with pytest.raises(RuntimeError, match="All providers failed"):
+        router.call("default", [{"role": "user", "content": "continue"}], [])
+
+    assert calls == ["gemini-3.8-flash"]
+    assert sleeps == [15.0]
+    assert clock.now == 15.0
+
+
 def test_all_available_models_have_pricing_and_provider_inference():
     from forge.runtime import ForgeRuntime
     from forge.cli.headless import infer_provider_from_model
@@ -575,8 +770,8 @@ def test_short_cooldown_exponential_backoff():
         sleep_fn=lambda seconds: None,
         free_tier_pacing=False,
     )
-    assert router._mark_gemini_cooldown("gemini-3.8-flash") == 15.0
-    assert router._mark_gemini_cooldown("gemini-3.8-flash") == 30.0
+    assert router._mark_gemini_cooldown("gemini-3.8-flash") == 45.0
+    assert router._mark_gemini_cooldown("gemini-3.8-flash") == 90.0
 
 
 def test_429_rotates_live_adapter_to_next_free_tier_model():
@@ -624,8 +819,8 @@ def test_429_rotates_live_adapter_to_next_free_tier_model():
         [],
     )
     assert provider == "gemini"
-    assert "gemini-3.6-flash" in response.content
-    assert adapter.model == "gemini-3.6-flash"
+    assert "gemini-3.5-flash-lite" in response.content
+    assert adapter.model == "gemini-3.5-flash-lite"
     assert any("rotating" in status.lower() for status in statuses)
 
 
@@ -649,13 +844,15 @@ def test_prepare_and_pacing_status_helpers():
         status_callback=statuses.append,
     )
 
+    cfg.model = "gemini-3.8-flash"
+    adapter.model = cfg.model
     router._mark_gemini_cooldown("gemini-3.8-flash", retry_after=10)
     assert router._prepare_free_tier_gemini(cfg) is True
-    assert cfg.model == "gemini-3.6-flash"
+    assert cfg.model == "gemini-3.5-flash-lite"
     assert any("Cooldown active" in status for status in statuses)
 
     cfg.model = "gemini-3.8-flash"
-    router._model_last_request["gemini-3.8-flash"] = 99.0
+    router._model_next_slot["gemini-3.8-flash"] = 103.0
     assert router._pacing_wait(cfg) is True
     assert sleeps == [3.0]
     assert any("Pacing" in status for status in statuses)
@@ -728,18 +925,23 @@ def test_coding_503_retry_uses_stronger_gemini_before_lite():
     )
 
     assert provider == "gemini"
-    assert calls == ["gemini-3.8-flash", "gemini-3.6-flash"]
-    assert sleeps == pytest.approx([0.25])
-    assert response.content == "handled by gemini-3.6-flash"
-    assert adapter.model == "gemini-3.6-flash"
+    assert calls == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+    assert sleeps == []
+    assert response.content == "handled by gemini-3.5-flash-lite"
+    assert adapter.model == "gemini-3.5-flash-lite"
     assert router.cost_meter.reserved_usd == 0.0
 
 
-def test_coding_role_upgrades_lite_model_when_stronger_model_is_available():
+@pytest.mark.parametrize(
+    "model",
+    ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+)
+def test_coding_role_keeps_the_configured_lite_model(model):
     calls: list[str] = []
 
     class RecordingAdapter:
-        model = "gemini-3.5-flash-lite"
+        def __init__(self):
+            self.model = model
 
         def __call__(self, messages, schemas):
             calls.append(self.model)
@@ -750,7 +952,7 @@ def test_coding_role_upgrades_lite_model_when_stronger_model_is_available():
         providers={
             "gemini": ProviderConfig(
                 name="gemini",
-                model="gemini-3.5-flash-lite",
+                model=model,
                 adapter=adapter,
             )
         },
@@ -766,24 +968,28 @@ def test_coding_role_upgrades_lite_model_when_stronger_model_is_available():
 
     assert provider == "gemini"
     assert response.content == "done"
-    assert calls == ["gemini-3.8-flash"]
-    assert adapter.model == "gemini-3.8-flash"
+    assert calls == [model]
+    assert adapter.model == model
 
 
-@pytest.mark.parametrize("status_code", [503, 429], ids=["server-unavailable", "rate-limit"])
+@pytest.mark.parametrize(
+    "status_code",
+    [503, 429, 404],
+    ids=["server-unavailable", "rate-limit", "model-not-found"],
+)
 def test_coding_lite_fallback_respects_transient_cooldown_and_recovers(status_code):
     clock = FakeClock()
     calls: list[str] = []
-    fail_strong_models = True
+    fail_preferred_models = True
 
     class FallbackAdapter:
-        model = "gemini-3.8-flash"
+        model = "gemini-3.5-flash-lite"
 
         def __call__(self, messages, schemas):
             calls.append(self.model)
-            if fail_strong_models and self.model in {
-                "gemini-3.8-flash",
-                "gemini-3.6-flash",
+            if fail_preferred_models and self.model in {
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite",
             }:
                 raise ProviderError(
                     f"Transient {status_code}",
@@ -802,7 +1008,7 @@ def test_coding_lite_fallback_respects_transient_cooldown_and_recovers(status_co
         providers={
             "gemini": ProviderConfig(
                 name="gemini",
-                model="gemini-3.8-flash",
+                model="gemini-3.5-flash-lite",
                 adapter=adapter,
             )
         },
@@ -821,14 +1027,14 @@ def test_coding_lite_fallback_respects_transient_cooldown_and_recovers(status_co
         [],
     )
 
-    assert first_response.content == "handled by gemini-3.5-flash-lite"
+    assert first_response.content == "handled by gemini-3.6-flash"
     assert calls == [
-        "gemini-3.8-flash",
-        "gemini-3.6-flash",
         "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3.6-flash",
     ]
-    assert router._cooldown_remaining("gemini-3.8-flash") >= 30.0
-    assert router._cooldown_remaining("gemini-3.6-flash") >= 30.0
+    assert router._cooldown_remaining("gemini-3.5-flash-lite") >= 30.0
+    assert router._cooldown_remaining("gemini-3.1-flash-lite") >= 30.0
 
     clock.now += 10.0
     _, second_response = router.call(
@@ -837,12 +1043,12 @@ def test_coding_lite_fallback_respects_transient_cooldown_and_recovers(status_co
         [],
     )
 
-    assert second_response.content == "handled by gemini-3.5-flash-lite"
-    assert calls[-1] == "gemini-3.5-flash-lite"
-    assert calls.count("gemini-3.8-flash") == 1
-    assert calls.count("gemini-3.6-flash") == 1
+    assert second_response.content == "handled by gemini-3.6-flash"
+    assert calls[-1] == "gemini-3.6-flash"
+    assert calls.count("gemini-3.5-flash-lite") == 1
+    assert calls.count("gemini-3.1-flash-lite") == 1
 
-    fail_strong_models = False
+    fail_preferred_models = False
     clock.now += 45.0
     _, recovered_response = router.call(
         "default",
@@ -850,6 +1056,35 @@ def test_coding_lite_fallback_respects_transient_cooldown_and_recovers(status_co
         [],
     )
 
-    assert recovered_response.content == "handled by gemini-3.8-flash"
-    assert calls[-1] == "gemini-3.8-flash"
-    assert adapter.model == "gemini-3.8-flash"
+    assert recovered_response.content == "handled by gemini-3.6-flash"
+    assert calls[-1] == "gemini-3.6-flash"
+    assert adapter.model == "gemini-3.6-flash"
+
+
+@pytest.mark.parametrize("status_code", [500, 502])
+def test_gemini_other_server_errors_retry_without_rotating(status_code):
+    calls: list[str] = []
+
+    def failing_adapter(messages, schemas):
+        calls.append("gemini-3.5-flash-lite")
+        raise ProviderError("Unexpected server error", status_code=status_code)
+
+    router = ModelRouter(
+        providers={
+            "gemini": ProviderConfig(
+                name="gemini",
+                model="gemini-3.5-flash-lite",
+                adapter=failing_adapter,
+            )
+        },
+        role_routes={"default": ["gemini"]},
+        max_retries=1,
+        free_tier_pacing=False,
+        sleep_fn=lambda seconds: None,
+    )
+
+    with pytest.raises(RuntimeError, match="All providers failed"):
+        router.call("default", [{"role": "user", "content": "work"}], [])
+
+    assert calls == ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite"]
+    assert router._cooldown_remaining("gemini-3.5-flash-lite") == 0.0

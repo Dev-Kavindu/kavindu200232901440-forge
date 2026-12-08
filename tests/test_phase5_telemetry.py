@@ -85,6 +85,12 @@ def test_configured_otel_sdk_exports_nested_redacted_spans(tmp_path: Path, monke
             "metadata": {"source": "test"},
             "secret": "test-secret-value",
         }) as parent:
+            parent.attributes.update({
+                "provider": "local",
+                "model": "offline-model",
+                "input_tokens": 12,
+                "output_tokens": 4,
+            })
             with tracer.start_span("tool.execute", {"tool": "Read"}) as child:
                 assert child.parent_span_id == parent.span_id
 
@@ -104,6 +110,10 @@ def test_configured_otel_sdk_exports_nested_redacted_spans(tmp_path: Path, monke
         assert native_parent.attributes["forge.span_id"] == parent.span_id
         assert native_child.attributes["forge.parent_span_id"] == parent.span_id
         assert native_parent.attributes["metadata"] == '{"source": "test"}'
+        assert native_parent.attributes["provider"] == "local"
+        assert native_parent.attributes["model"] == "offline-model"
+        assert native_parent.attributes["input_tokens"] == 12
+        assert native_parent.attributes["output_tokens"] == 4
         assert native_error.status.status_code == trace.StatusCode.ERROR
         assert "test-secret-value" not in json.dumps(dict(native_error.attributes), default=str)
         assert "test-secret-value" not in (native_error.status.description or "")

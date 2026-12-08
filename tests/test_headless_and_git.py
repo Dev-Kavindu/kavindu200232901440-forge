@@ -14,7 +14,7 @@ from forge.orchestrator.model_router import BudgetExceededError
 from forge.policy.permissions import PermissionEngine, PermissionMode
 from forge.runtime import ForgeRuntime
 from forge.tools.git_tools import GitBranchInput, GitCommitInput, GitDraftPRInput
-from forge.tools.registry import ToolRegistry
+from forge.tools.registry import ToolCallRequest, ToolRegistry
 
 
 def _init_repo(repo: Path) -> None:
@@ -29,8 +29,16 @@ def _init_repo(repo: Path) -> None:
 def test_headless_stream_json_and_exit_code_success():
     registry = ToolRegistry(PermissionEngine(mode=PermissionMode.ASK))
     loop = AgenticLoop(
-        model_fn=lambda msgs, schemas: ModelTurnResponse(content="PR looks clean.", input_tokens=20, output_tokens=10, cost_usd=0.001),
+        model_fn=lambda msgs, schemas: ModelTurnResponse(
+            content="PR looks clean.",
+            input_tokens=20,
+            output_tokens=10,
+            cost_usd=0.001,
+            provider="gemini",
+            model="gemini-3.5-flash-lite",
+        ),
         registry=registry,
+        session_id="headless-test-session",
     )
 
     buf = io.StringIO()
@@ -39,9 +47,127 @@ def test_headless_stream_json_and_exit_code_success():
     assert code == ForgeExitCode.SUCCESS
     events = [json.loads(line) for line in buf.getvalue().strip().splitlines()]
     assert events[0]["type"] == "session_start"
+    assert events[0]["session_id"] == "headless-test-session"
     assert events[-1]["type"] == "result"
+    assert events[-1]["session_id"] == "headless-test-session"
     assert events[-1]["final_message"] == "PR looks clean."
     assert events[-1]["exit_code"] == 0
+    turn_end = next(event for event in events if event["type"] == "turn_end")
+    assert turn_end["provider"] == "gemini"
+    assert turn_end["model"] == "gemini-3.5-flash-lite"
+    assert turn_end["input_tokens"] == 20
+    assert turn_end["output_tokens"] == 10
+
+
+def test_headless_stream_json_emits_turn_and_tool_progress_without_arguments():
+    responses = iter(
+        [
+            ModelTurnResponse(
+                tool_calls=[
+                    ToolCallRequest(
+                        call_id="call-1",
+                        tool_name="UnknownTool",
+                        arguments={"private_input": "do not serialize"},
+                    )
+                ]
+            ),
+            ModelTurnResponse(content="Finished."),
+        ]
+    )
+    loop = AgenticLoop(
+        model_fn=lambda messages, schemas: next(responses),
+        registry=ToolRegistry(PermissionEngine(mode=PermissionMode.ASK)),
+        session_id="progress-test-session",
+    )
+
+    output = io.StringIO()
+    exit_code = run_headless(
+        loop,
+        prompt="Run a tool",
+        output_format="stream-json",
+        out_stream=output,
+    )
+    events = [json.loads(line) for line in output.getvalue().splitlines()]
+
+    assert exit_code == ForgeExitCode.SUCCESS
+    assert [event["type"] for event in events] == [
+        "session_start",
+        "turn_start",
+        "turn_end",
+        "tool_start",
+        "tool_end",
+        "turn_start",
+        "turn_end",
+        "result",
+    ]
+    assert events[1]["turn"] == 1
+    assert events[3]["tool_name"] == "UnknownTool"
+    assert events[4]["error_code"] == "UNKNOWN_TOOL"
+    assert all(
+        event.get("session_id") == "progress-test-session"
+        for event in events
+        if event["type"] in {"turn_start", "turn_end", "tool_start", "tool_end"}
+    )
+    assert "private_input" not in output.getvalue()
+    assert loop.progress_callback is None
+
+
+def test_headless_stream_json_emits_error_and_limit_turn_events():
+    cases = [
+        (
+            lambda messages, schemas: (_ for _ in ()).throw(ValueError("model failure")),
+            LoopLimits(),
+            ForgeExitCode.RUNTIME_ERROR,
+            "error",
+            "ValueError",
+        ),
+        (
+            lambda messages, schemas: (_ for _ in ()).throw(BudgetExceededError("budget cap")),
+            LoopLimits(),
+            ForgeExitCode.BUDGET_OR_LIMIT_REACHED,
+            "limit_reached",
+            "BUDGET_EXCEEDED",
+        ),
+        (
+            lambda messages, schemas: ModelTurnResponse(input_tokens=2, output_tokens=1),
+            LoopLimits(max_tokens=1),
+            ForgeExitCode.BUDGET_OR_LIMIT_REACHED,
+            "limit_reached",
+            "MAX_TOKENS_EXCEEDED",
+        ),
+    ]
+
+    for model_fn, limits, expected_exit, expected_status, expected_reason in cases:
+        loop = AgenticLoop(
+            model_fn=model_fn,
+            registry=ToolRegistry(PermissionEngine(mode=PermissionMode.ASK)),
+            limits=limits,
+        )
+        output = io.StringIO()
+
+        assert run_headless(
+            loop,
+            prompt="Exercise a terminal turn state",
+            output_format="stream-json",
+            out_stream=output,
+        ) == expected_exit
+        events = [json.loads(line) for line in output.getvalue().splitlines()]
+        turn_end = next(event for event in events if event["type"] == "turn_end")
+        assert turn_end["status"] == expected_status
+        assert turn_end.get("error_code", turn_end.get("stop_reason")) == expected_reason
+
+
+def test_headless_text_output_does_not_include_json_progress_events():
+    loop = AgenticLoop(
+        model_fn=lambda messages, schemas: ModelTurnResponse(content="Readable final output."),
+        registry=ToolRegistry(PermissionEngine(mode=PermissionMode.ASK)),
+    )
+    output = io.StringIO()
+
+    assert run_headless(loop, prompt="Hello", output_format="text", out_stream=output) == ForgeExitCode.SUCCESS
+
+    assert output.getvalue() == "Readable final output.\n"
+    assert loop.progress_callback is None
 
 
 def test_headless_exit_code_on_budget_limit():

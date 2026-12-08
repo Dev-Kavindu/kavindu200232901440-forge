@@ -1,9 +1,11 @@
+import ast
 import json
 import os
 import re
 import sys
 import uuid
 from pathlib import Path
+from threading import Event
 from typing import Any, Callable, Optional
 
 from forge.cli.commands_and_skills import (
@@ -20,12 +22,18 @@ from forge.context.engine import (
     ReadArtifactInput,
     ToolOutputStore,
 )
+from forge.context.todo_context import TodoContextSync
 from forge.config_store import GlobalConfigStore
 from forge.mcp.mcp_bridge import MCPClient, MCPServer, load_mcp_server_configs
 from forge.memory.code_index import CodeIndex, SymbolSearchInput
 from forge.memory.forge_md import ForgeMemoryManager
 from forge.orchestrator.loop import AgenticLoop, LoopLimits, LoopRunResult, ModelCallable, ModelTurnResponse
-from forge.orchestrator.model_router import CostMeter, ModelRouter, ProviderConfig
+from forge.orchestrator.model_router import (
+    NVIDIA_CODING_MODELS,
+    CostMeter,
+    ModelRouter,
+    ProviderConfig,
+)
 from forge.orchestrator.plan_mode import ExecutionPlan, PlanModeController, PlanReviewResult
 from forge.orchestrator.providers import GeminiProviderAdapter, OpenAIProviderAdapter
 from forge.orchestrator.subagents import (
@@ -101,6 +109,7 @@ class ForgeRuntime:
             "gpt-6-sol",
             "gpt-6-astra",
         ],
+        "nvidia": list(NVIDIA_CODING_MODELS),
     }
 
     def __init__(
@@ -202,6 +211,7 @@ class ForgeRuntime:
                 exclusion_policy=self.workspace_registry.exclusions,
             )
         )
+        self.todo_context = TodoContextSync(self.workspace_registry)
         self.memory = ForgeMemoryManager(
             self.repo_root,
             exclusion_policy=self.workspace_registry.exclusions,
@@ -252,6 +262,7 @@ class ForgeRuntime:
         self.search_tools = SearchAndTodoToolSet(
             self.workspace_root,
             workspace_registry=self.workspace_registry,
+            todo_context_sync=self.todo_context.sync,
         )
         self.registry.register("Glob", "Find files using a glob pattern.", GlobInput, self.search_tools.glob, lambda p: p.path or str(self.workspace_root))
         self.registry.register("Grep", "Search file contents.", GrepInput, self.search_tools.grep, lambda p: p.path or str(self.workspace_root))
@@ -294,6 +305,7 @@ class ForgeRuntime:
             session_id=self.session_id,
             workspace_registry=self.workspace_registry,
         )
+        self.plan_controller.set_state_path(self.checkpoints.session_dir / "plan.json")
         self._bind_session_recording()
         self.verifier = SelfVerificationEngine(self.repo_root, sandbox=self.sandbox)
         if self.auto_verify is None:
@@ -343,7 +355,7 @@ class ForgeRuntime:
             self.model_router = model_router
             self.model_router.free_tier_pacing = free_tier_pacing
             self.model_router.min_request_interval_sec = min_request_interval
-            self.model_router.status_callback = self.status_callback
+            self.model_router.status_callback = self._record_router_status
         elif providers:
             self.model_router = ModelRouter(
                 providers=providers,
@@ -352,7 +364,7 @@ class ForgeRuntime:
                 redactor=self.redactor,
                 free_tier_pacing=free_tier_pacing,
                 min_request_interval_sec=min_request_interval,
-                status_callback=self.status_callback,
+                status_callback=self._record_router_status,
             )
         elif dry_run:
             from forge.orchestrator.model_router import ProviderConfig
@@ -368,27 +380,28 @@ class ForgeRuntime:
                 redactor=self.redactor,
                 free_tier_pacing=False,
                 min_request_interval_sec=min_request_interval,
-                status_callback=self.status_callback,
+                status_callback=self._record_router_status,
             )
         else:
             if provider and not dry_run:
-                key_name = "OPENAI_API_KEY" if provider == "openai" else "GEMINI_API_KEY"
+                key_name = {
+                    "openai": "OPENAI_API_KEY",
+                    "gemini": "GEMINI_API_KEY",
+                    "nvidia": "NVIDIA_API_KEY",
+                }.get(provider, "GEMINI_API_KEY")
                 resolved_keys = self._resolved_api_keys_from_env_workspace()
                 if provider not in resolved_keys:
                     raise RuntimeError(
                         f"Missing API key: {key_name} is required for provider '{provider}'."
                     )
             if model and provider is None and not dry_run:
-                normalized = model.lower()
-                inferred = (
-                    "gemini"
-                    if normalized.startswith("gemini-")
-                    else "openai"
-                    if normalized.startswith("gpt-")
-                    else None
-                )
+                inferred = self.infer_provider(model)
                 if inferred:
-                    key_name = "OPENAI_API_KEY" if inferred == "openai" else "GEMINI_API_KEY"
+                    key_name = {
+                        "openai": "OPENAI_API_KEY",
+                        "gemini": "GEMINI_API_KEY",
+                        "nvidia": "NVIDIA_API_KEY",
+                    }.get(inferred, "GEMINI_API_KEY")
                     if inferred not in self._resolved_api_keys_from_env_workspace():
                         raise RuntimeError(
                             f"Missing API key: {key_name} is required for provider '{inferred}'."
@@ -396,8 +409,8 @@ class ForgeRuntime:
             env_providers = self._providers_from_environment(http_timeout_seconds)
             if not env_providers:
                 raise RuntimeError(
-                    "No model provider configured. Set OPENAI_API_KEY or GEMINI_API_KEY "
-                    "or use --dry-run."
+                    "No model provider configured. Set OPENAI_API_KEY, GEMINI_API_KEY, "
+                    "or NVIDIA_API_KEY, or use --dry-run."
                 )
             self.model_router = ModelRouter(
                 providers=env_providers,
@@ -406,18 +419,14 @@ class ForgeRuntime:
                 redactor=self.redactor,
                 free_tier_pacing=free_tier_pacing,
                 min_request_interval_sec=min_request_interval,
-                status_callback=self.status_callback,
+                status_callback=self._record_router_status,
             )
 
         if provider or model:
             selected_provider = provider
             selected_model = model
             if selected_model and selected_provider is None:
-                normalized = selected_model.lower()
-                if normalized.startswith("gemini-"):
-                    selected_provider = "gemini"
-                elif normalized.startswith("gpt-"):
-                    selected_provider = "openai"
+                selected_provider = self.infer_provider(selected_model)
             if selected_model:
                 self.set_active_model(selected_provider, selected_model)
             elif selected_provider:
@@ -612,6 +621,7 @@ class ForgeRuntime:
         for provider, env_name in (
             ("gemini", "GEMINI_API_KEY"),
             ("openai", "OPENAI_API_KEY"),
+            ("nvidia", "NVIDIA_API_KEY"),
         ):
             key = os.getenv(env_name)
             if not key:
@@ -630,7 +640,11 @@ class ForgeRuntime:
         return keys
 
     def has_valid_api_key(self, provider: Optional[str] = None) -> bool:
-        providers = [provider] if provider in ("gemini", "openai") else ["gemini", "openai"]
+        providers = [provider] if provider in ("gemini", "openai", "nvidia") else [
+            "gemini",
+            "openai",
+            "nvidia",
+        ]
         resolved = self._resolved_api_keys_from_env_workspace()
         for candidate in providers:
             key = resolved.get(candidate)
@@ -653,6 +667,8 @@ class ForgeRuntime:
                 selected_provider = "gemini"
             elif os.getenv("OPENAI_API_KEY"):
                 selected_provider = "openai"
+            elif os.getenv("NVIDIA_MODEL") or os.getenv("NVIDIA_API_KEY"):
+                selected_provider = "nvidia"
             elif self.workspace_env.get("GEMINI_MODEL"):
                 selected_provider = "gemini"
             elif self.workspace_env.get("OPENAI_MODEL"):
@@ -661,6 +677,8 @@ class ForgeRuntime:
                 selected_provider = "gemini"
             elif self.workspace_env.get("OPENAI_API_KEY"):
                 selected_provider = "openai"
+            elif self.workspace_env.get("NVIDIA_MODEL") or self.workspace_env.get("NVIDIA_API_KEY"):
+                selected_provider = "nvidia"
             else:
                 selected_provider = self.global_config.default_provider
 
@@ -675,7 +693,7 @@ class ForgeRuntime:
                         else "gemini-3.8-flash"
                     )
                 )
-            else:
+            elif selected_provider == "openai":
                 selected_model = (
                     os.getenv("OPENAI_MODEL")
                     or self.workspace_env.get("OPENAI_MODEL")
@@ -683,6 +701,16 @@ class ForgeRuntime:
                         self.global_config.default_model
                         if self.global_config.default_provider == "openai"
                         else "gpt-6.2-sol"
+                    )
+                )
+            else:
+                selected_model = (
+                    os.getenv("NVIDIA_MODEL")
+                    or self.workspace_env.get("NVIDIA_MODEL")
+                    or (
+                        self.global_config.default_model
+                        if self.global_config.default_provider == "nvidia"
+                        else NVIDIA_CODING_MODELS[0]
                     )
                 )
         return selected_provider, selected_model
@@ -713,6 +741,37 @@ class ForgeRuntime:
                 name="openai",
                 model=model,
                 adapter=OpenAIProviderAdapter(api_key=openai_key, model=model, timeout_seconds=timeout_seconds),
+            )
+        nvidia_key = (
+            os.getenv("NVIDIA_API_KEY")
+            or self.workspace_env.get("NVIDIA_API_KEY")
+            or self.global_config.api_keys.get("nvidia")
+        )
+        if nvidia_key:
+            clean = nvidia_key.strip()
+            lower = clean.lower()
+            if lower.startswith("your-") or lower in {"placeholder", "changeme", "replace-me"}:
+                nvidia_key = None
+        if nvidia_key:
+            model = (
+                os.getenv("NVIDIA_MODEL")
+                or self.workspace_env.get("NVIDIA_MODEL")
+                or (
+                    self.global_config.default_model
+                    if self.global_config.default_provider == "nvidia"
+                    else NVIDIA_CODING_MODELS[0]
+                )
+            )
+            providers["nvidia"] = ProviderConfig(
+                name="nvidia",
+                model=model,
+                adapter=OpenAIProviderAdapter(
+                    api_key=nvidia_key,
+                    model=model,
+                    base_url="https://integrate.api.nvidia.com/v1",
+                    timeout_seconds=timeout_seconds,
+                    provider_label="NVIDIA NIM",
+                ),
             )
         gemini_key = (
             os.getenv("GEMINI_API_KEY")
@@ -747,6 +806,8 @@ class ForgeRuntime:
             return "gemini"
         if normalized.startswith("gpt-"):
             return "openai"
+        if normalized.startswith(("qwen/", "moonshotai/", "deepseek/", "minimaxai/")):
+            return "nvidia"
         return None
 
     def set_active_model(self, provider: str | None, model: str) -> str:
@@ -755,9 +816,9 @@ class ForgeRuntime:
             raise ValueError("Model name cannot be empty.")
 
         selected_provider = provider.strip().lower() if provider else self.infer_provider(clean_model)
-        if selected_provider not in ("openai", "gemini", "dry-run"):
+        if selected_provider not in ("openai", "gemini", "nvidia", "dry-run"):
             raise ValueError(
-                f"Unknown provider '{selected_provider}'. Use 'openai' or 'gemini'."
+                f"Unknown provider '{selected_provider}'. Use 'openai', 'gemini', or 'nvidia'."
             )
 
         if self.dry_run:
@@ -766,7 +827,11 @@ class ForgeRuntime:
             return f"Switched to dry-run model '{clean_model}'."
 
         if selected_provider not in self.model_router.providers:
-            key_name = "OPENAI_API_KEY" if selected_provider == "openai" else "GEMINI_API_KEY"
+            key_name = {
+                "openai": "OPENAI_API_KEY",
+                "gemini": "GEMINI_API_KEY",
+                "nvidia": "NVIDIA_API_KEY",
+            }[selected_provider]
             if selected_provider not in self._resolved_api_keys_from_env_workspace():
                 raise RuntimeError(
                     f"Missing API key: {key_name} is required for provider '{selected_provider}'."
@@ -781,6 +846,9 @@ class ForgeRuntime:
         if hasattr(adapter, "model"):
             adapter.model = clean_model
 
+        if selected_provider == "gemini":
+            self.model_router.set_preferred_gemini_model(clean_model)
+
         configured = [name for name in self.model_router.providers if name != selected_provider]
         self.model_router.role_routes["default"] = [selected_provider, *configured]
         self.active_provider = selected_provider
@@ -789,8 +857,8 @@ class ForgeRuntime:
 
     def update_api_key(self, provider: str, api_key: str) -> str:
         provider = provider.strip().lower()
-        if provider not in ("openai", "gemini"):
-            raise ValueError("Provider must be 'openai' or 'gemini'.")
+        if provider not in ("openai", "gemini", "nvidia"):
+            raise ValueError("Provider must be 'openai', 'gemini', or 'nvidia'.")
         clean_key = api_key.strip()
         if not clean_key:
             raise ValueError("API key cannot be empty.")
@@ -801,12 +869,23 @@ class ForgeRuntime:
         self.redactor.extra_secrets = list(dict.fromkeys(extra + [clean_key]))
 
         model = (
-            "gemini-3.8-flash"
-            if provider == "gemini"
-            else "gpt-6.2-sol"
+            self.global_config.default_model
+            if self.global_config.default_provider == provider
+            else {
+                "gemini": "gemini-3.8-flash",
+                "openai": "gpt-6.2-sol",
+                "nvidia": NVIDIA_CODING_MODELS[0],
+            }[provider]
         )
         if provider == "gemini":
             adapter = GeminiProviderAdapter(api_key=clean_key, model=model)
+        elif provider == "nvidia":
+            adapter = OpenAIProviderAdapter(
+                api_key=clean_key,
+                model=model,
+                base_url="https://integrate.api.nvidia.com/v1",
+                provider_label="NVIDIA NIM",
+            )
         else:
             adapter = OpenAIProviderAdapter(api_key=clean_key, model=model)
         self.model_router.providers[provider] = ProviderConfig(
@@ -814,6 +893,8 @@ class ForgeRuntime:
             model=model,
             adapter=adapter,
         )
+        if provider == "gemini":
+            self.model_router.set_preferred_gemini_model(model)
         return f"Updated {provider} API key. Provider is available immediately."
 
     def list_available_models(self) -> dict[str, list[str]]:
@@ -957,13 +1038,33 @@ class ForgeRuntime:
 
         if self.permissions.mode == PermissionMode.PLAN:
             lines.append(
-                "Plan Mode is active: explore with read-only tools only. Do not write files, "
-                "run Bash, or update todos. Finish with one JSON object matching "
-                "{\"goal\": \"...\", \"summary\": \"...\", \"steps\": "
-                "[{\"id\": \"1\", \"description\": \"...\"}]} and make no tool calls."
+                "Plan Mode is active (READ-ONLY). Strictly DO NOT call Write, Edit, MultiEdit, "
+                "NotebookEdit, Bash, GitCommit, GitBranch, or TodoWrite — they are blocked in Plan Mode. "
+                "Only use Read, Glob, Grep, or SymbolSearch if needed, then respond with ONLY a raw JSON "
+                "object (no markdown prose outside JSON) matching:\n"
+                '{"goal": "...", "summary": "...", "phases": [{"id": "1", "title": "...", '
+                '"steps": [{"id": "1", "description": "..."}]}]}'
             )
 
         return "\n\n".join(lines)
+
+    def _record_router_status(self, message: str) -> None:
+        safe_message = self.redactor.redact_text(message)
+        lowered = safe_message.lower()
+        category = "pacing" if "pacing" in lowered else "balancer"
+        is_error = any(
+            marker in lowered
+            for marker in ("error", "failed", "unavailable", "rate limit", "quota")
+        )
+        with self.telemetry.start_span(
+            f"router.{category}",
+            {"category": category, "message": safe_message},
+        ) as span:
+            if is_error:
+                span.status = "ERROR"
+                span.error_message = safe_message
+        if self.status_callback is not None:
+            self.status_callback(message)
 
     def build_model_callable(self, role: str = "default") -> ModelCallable:
         def model_callable(messages: list[dict[str, Any]], tool_schemas: list[dict[str, Any]]) -> ModelTurnResponse:
@@ -973,21 +1074,37 @@ class ForgeRuntime:
                 tool_schemas=tool_schemas,
                 memory_context=memory_context,
                 conversation_messages=messages,
+                workspace_context=self.todo_context.load_context(),
             )
             if self.context.should_compact(cache_messages):
                 cache_messages = self.context.compact(
                     cache_messages,
                     state=self._build_compaction_state(cache_messages),
                 )
-            with self.telemetry.start_span("model.call", {"provider": "routed"}):
+            with self.telemetry.start_span(
+                "model.call",
+                {"provider": "routed"},
+            ) as span:
                 provider_name, response = self.model_router.call(role, cache_messages, tool_schemas)
+                model_name = self.model_router.providers[provider_name].model
+                response.provider = provider_name
+                response.model = model_name
+                span.attributes.update({
+                    "provider": provider_name,
+                    "model": model_name,
+                    "input_tokens": response.input_tokens,
+                    "output_tokens": response.output_tokens,
+                })
                 self.transcript.record("model_call", {
                     "provider": provider_name,
+                    "model": model_name,
                     "role": role,
                     "input_tokens": response.input_tokens,
                     "output_tokens": response.output_tokens,
                     "cost_usd": response.cost_usd,
                     "hard_cap_usd": self.model_router.cost_meter.hard_cap_usd,
+                    "span_id": span.span_id,
+                    "parent_span_id": span.parent_span_id,
                 })
                 return response
 
@@ -1000,33 +1117,182 @@ class ForgeRuntime:
 
     @staticmethod
     def parse_execution_plan(content: str) -> ExecutionPlan:
-        text = content.strip()
-        if not text:
+        original = content.strip()
+        if not original:
             raise ValueError("The model did not provide an execution plan.")
-        fenced = re.search(r"```(?:json)?\s*(.*?)\s*```", text, flags=re.IGNORECASE | re.DOTALL)
-        if fenced:
-            text = fenced.group(1).strip()
-        try:
-            payload = json.loads(text)
-        except json.JSONDecodeError:
-            start, end = text.find("{"), text.rfind("}")
-            if start < 0 or end < start:
-                raise ValueError("The model response does not contain a JSON execution plan.")
+
+        candidates = re.findall(
+            r"```(?:json)?\s*(.*?)\s*```",
+            original,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        candidates.append(original)
+        extracted = ForgeRuntime._extract_plan_json(original)
+        if extracted is not None:
+            candidates.append(extracted)
+
+        parse_error: Optional[Exception] = None
+        validation_error: Optional[Exception] = None
+        for candidate in dict.fromkeys(item.strip() for item in candidates if item.strip()):
             try:
-                payload = json.loads(text[start:end + 1])
+                payload = json.loads(candidate)
             except json.JSONDecodeError as err:
-                raise ValueError("The model response contains invalid plan JSON.") from err
-        try:
-            return ExecutionPlan.model_validate(payload)
-        except ValueError as err:
-            raise ValueError(f"The model response is not a valid execution plan: {err}") from err
+                parse_error = err
+                repaired = re.sub(r",\s*([}\]])", r"\1", candidate)
+                try:
+                    payload = json.loads(repaired)
+                except json.JSONDecodeError:
+                    try:
+                        payload = ast.literal_eval(candidate)
+                    except (SyntaxError, ValueError):
+                        continue
+            if not isinstance(payload, dict):
+                continue
+            try:
+                return ExecutionPlan.model_validate(payload)
+            except ValueError as err:
+                validation_error = err
+
+        phased_plan = ForgeRuntime._parse_phase_sections(original)
+        if phased_plan is not None:
+            return phased_plan
+        if validation_error is not None:
+            raise ValueError(
+                f"The model response is not a valid execution plan: {validation_error}"
+            ) from validation_error
+        if parse_error is not None and "{" in original:
+            raise ValueError("The model response contains invalid plan JSON.") from parse_error
+        raise ValueError("The model response does not contain a JSON or phased execution plan.")
+
+    @staticmethod
+    def _extract_plan_json(text: str) -> Optional[str]:
+        start = text.find("{")
+        if start < 0:
+            return None
+        depth = 0
+        in_string = False
+        escaped = False
+        for index in range(start, len(text)):
+            char = text[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start:index + 1]
+        return None
+
+    @staticmethod
+    def _parse_phase_sections(text: str) -> Optional[ExecutionPlan]:
+        heading = re.compile(
+            r"^(?:Phase|Step)\s+([A-Za-z0-9_-]+)\s*(?:[:\-–—]\s*(.*))?$",
+            flags=re.IGNORECASE,
+        )
+        lines = [
+            line for line in text.splitlines()
+            if not line.strip().startswith("```")
+        ]
+        sections = []
+        for index, line in enumerate(lines):
+            normalized = line.strip()
+            normalized = re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+)", "", normalized)
+            normalized = re.sub(r"^#{1,6}\s*", "", normalized)
+            match = heading.match(normalized.strip().strip("*").strip())
+            if match:
+                sections.append((index, match))
+        if not sections:
+            return None
+
+        phases: list[dict[str, Any]] = []
+        for section_index, (start, match) in enumerate(sections):
+            end = sections[section_index + 1][0] if section_index + 1 < len(sections) else len(lines)
+            identifier = match.group(1)
+            title = (match.group(2) or "").strip().strip("*").strip() or f"Phase {identifier}"
+            steps: list[str] = []
+            for line in lines[start + 1:end]:
+                stripped = line.strip()
+                if not stripped or stripped.lower() in {"steps", "steps:"}:
+                    continue
+                if stripped.startswith("---") or stripped.startswith("|"):
+                    continue
+                bullet = re.match(r"^(?:[-*+]\s+|\d+[.)]\s+)(.+)$", stripped)
+                if bullet:
+                    steps.append(bullet.group(1).strip())
+                elif steps:
+                    steps[-1] = f"{steps[-1]} {stripped}"
+                else:
+                    steps.append(stripped)
+            if not steps:
+                steps = [title]
+            phase: dict[str, Any] = {
+                "id": identifier,
+                "title": title,
+                "steps": steps,
+            }
+            if identifier.isdigit():
+                phase["number"] = int(identifier)
+            phases.append(phase)
+        if not phases:
+            return None
+
+        preamble = [line.strip() for line in lines[:sections[0][0]] if line.strip()]
+        goal = next(
+            (
+                match.group(1).strip()
+                for line in preamble
+                if (match := re.match(r"^Goal\s*:\s*(.+)$", line, re.IGNORECASE))
+            ),
+            None,
+        )
+        summary = next(
+            (
+                match.group(1).strip()
+                for line in preamble
+                if (match := re.match(r"^Summary\s*:\s*(.+)$", line, re.IGNORECASE))
+            ),
+            None,
+        )
+        if goal is None:
+            goal = next(
+                (
+                    line.lstrip("# ").strip()
+                    for line in preamble
+                    if not re.match(r"^(?:Goal|Summary)\s*:", line, re.IGNORECASE)
+                ),
+                phases[0]["title"],
+            )
+        return ExecutionPlan(
+            goal=goal,
+            summary=summary or f"Phased execution plan for {goal}",
+            phases=phases,
+        )
 
     def submit_plan(
         self,
         plan: ExecutionPlan,
         review_callback: Callable[[ExecutionPlan], PlanReviewResult],
     ) -> PlanReviewResult:
-        return self.plan_controller.submit_plan(plan, review_callback)
+        result = self.plan_controller.submit_plan(plan, review_callback)
+        self.sync_plan_checkpoint()
+        return result
+
+    def sync_plan_checkpoint(self) -> None:
+        self.checkpoints.update_plan_state(self.plan_controller.checkpoint_state())
+
+    def rewind(self, target_turn: int) -> SessionState:
+        state = self.checkpoints.rewind(target_turn)
+        self.plan_controller.restore_checkpoint_state(state.plan_state)
+        return state
 
     def _save_loop_checkpoint(
         self,
@@ -1040,7 +1306,27 @@ class ForgeRuntime:
             turn=self.checkpoints.current_turn + 1,
             messages=messages,
             touched_files=touched_files,
+            plan_state=self.plan_controller.checkpoint_state(),
         )
+
+    def ensure_result_checkpoint(
+        self,
+        result: LoopRunResult,
+        checkpoint_turn_before: int,
+    ) -> None:
+        needs_checkpoint = self.checkpoints.current_turn == checkpoint_turn_before
+        if not needs_checkpoint:
+            try:
+                saved = json.loads(
+                    self.checkpoints.session_file.read_text(encoding="utf-8")
+                )
+            except (OSError, json.JSONDecodeError) as error:
+                raise RuntimeError(
+                    "Unable to verify the latest session checkpoint."
+                ) from error
+            needs_checkpoint = saved.get("messages") != result.messages
+        if needs_checkpoint:
+            self._save_loop_checkpoint(result.messages, result.touched_files)
 
     def create_loop(self, limits: Optional[LoopLimits] = None) -> AgenticLoop:
         return AgenticLoop(
@@ -1054,12 +1340,15 @@ class ForgeRuntime:
             hook_runner=self.hook_runner,
             telemetry=self.telemetry,
             transcript=self.transcript,
+            session_id=self.session_id,
         )
 
     def resume(self, session_id: str) -> tuple[CheckpointManager, SessionState]:
         manager, state = CheckpointManager.resume(self.repo_root, session_id)
         self.checkpoints = manager
         self.session_id = session_id
+        self.plan_controller.set_state_path(manager.session_dir / "plan.json")
+        self.plan_controller.restore_checkpoint_state(state.plan_state)
         self._bind_session_recording()
         return manager, state
 
@@ -1108,58 +1397,8 @@ class ForgeRuntime:
                 initial_messages=initial_messages,
                 cancel_event=None,
             )
-            should_verify = self.auto_verify if auto_verify is None else auto_verify
-            report: Optional[VerificationReport] = None
-            if (
-                should_verify
-                and result.status == "completed"
-                and self.verifier.commands
-                and (result.touched_files or not self.dry_run)
-            ):
-                report = self.verifier.verify_once()
-                self.last_verification_report = report
-                max_fix_attempts = 2
-                attempt = 0
-                while not report.passed and attempt < max_fix_attempts:
-                    attempt += 1
-                    fix_prompt = (
-                        "Self-verification failed on your recent changes. Diagnose each failure from the compiler output below. "
-                        "Use Read offset/limit for only the referenced lines, apply targeted Edit changes, and rerun the failed command; "
-                        "do not re-read whole files or full artifacts unless necessary.\n\n"
-                        f"{report.format_evidence_report()}"
-                    )
-                    fix_res = loop.run(
-                        user_goal=fix_prompt,
-                        initial_messages=result.messages,
-                        cancel_event=None,
-                    )
-                    merged_touched = list(result.touched_files)
-                    for f in fix_res.touched_files:
-                        if f not in merged_touched:
-                            merged_touched.append(f)
-                    result = LoopRunResult(
-                        status=fix_res.status,
-                        final_message=fix_res.final_message,
-                        turns_used=result.turns_used + fix_res.turns_used,
-                        total_tokens=result.total_tokens + fix_res.total_tokens,
-                        total_cost_usd=result.total_cost_usd + fix_res.total_cost_usd,
-                        stop_reason=fix_res.stop_reason,
-                        messages=fix_res.messages,
-                        touched_files=merged_touched,
-                    )
-                    if fix_res.status != "completed":
-                        break
-                    report = self.verifier.verify_once()
-                    report.iterations = attempt + 1
-                    self.last_verification_report = report
-                if result.status == "completed" and not report.passed:
-                    result.status = "verification_failed"
-                    result.stop_reason = "VERIFICATION_FAILED"
-                if report is not None:
-                    evidence = report.format_evidence_report()
-                    result.final_message = f"{result.final_message}\n\n{evidence}"
-        if self.checkpoints.current_turn == checkpoint_turn_before:
-            self._save_loop_checkpoint(result.messages, result.touched_files)
+            result = self.verify_result(result, loop, auto_verify=auto_verify)
+        self.ensure_result_checkpoint(result, checkpoint_turn_before)
         self.transcript.record("loop_result", {
             "status": result.status,
             "turns_used": result.turns_used,
@@ -1167,4 +1406,68 @@ class ForgeRuntime:
             "total_cost_usd": result.total_cost_usd,
             "stop_reason": result.stop_reason,
         })
+        return result
+
+    def verify_result(
+        self,
+        result: LoopRunResult,
+        loop: AgenticLoop,
+        *,
+        auto_verify: Optional[bool] = None,
+        cancel_event: Optional[Event] = None,
+    ) -> LoopRunResult:
+        """Verify a completed run and make bounded, evidence-guided repair attempts."""
+        should_verify = self.auto_verify if auto_verify is None else auto_verify
+        self.last_verification_report = None
+        if (
+            not should_verify
+            or result.status != "completed"
+            or not self.verifier.commands
+            or not (result.touched_files or not self.dry_run)
+        ):
+            return result
+
+        report = self.verifier.verify_once()
+        self.last_verification_report = report
+        max_fix_attempts = 2
+        attempt = 0
+        while not report.passed and attempt < max_fix_attempts:
+            attempt += 1
+            fix_prompt = (
+                "Self-verification failed on your recent changes. Diagnose each failure from the compiler output below. "
+                "Use Read offset/limit for only the referenced lines, apply targeted Edit changes, and rerun the failed command; "
+                "do not re-read whole files or full artifacts unless necessary.\n\n"
+                f"{report.format_evidence_report()}"
+            )
+            fix_result = loop.run(
+                user_goal=fix_prompt,
+                initial_messages=result.messages,
+                cancel_event=cancel_event,
+            )
+            merged_touched = list(result.touched_files)
+            for path in fix_result.touched_files:
+                if path not in merged_touched:
+                    merged_touched.append(path)
+            result = LoopRunResult(
+                status=fix_result.status,
+                final_message=fix_result.final_message,
+                turns_used=result.turns_used + fix_result.turns_used,
+                total_tokens=result.total_tokens + fix_result.total_tokens,
+                total_cost_usd=result.total_cost_usd + fix_result.total_cost_usd,
+                stop_reason=fix_result.stop_reason,
+                messages=fix_result.messages,
+                touched_files=merged_touched,
+            )
+            if fix_result.status != "completed":
+                break
+            report = self.verifier.verify_once()
+            report.iterations = attempt + 1
+            self.last_verification_report = report
+
+        if result.status == "completed" and not report.passed:
+            result.status = "verification_failed"
+            result.stop_reason = "VERIFICATION_FAILED"
+        result.final_message = (
+            f"{result.final_message}\n\n{report.format_evidence_report()}"
+        )
         return result

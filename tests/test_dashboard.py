@@ -93,6 +93,48 @@ def test_dashboard_partial_transcript_values_do_not_break_state():
     json.dumps(state, allow_nan=False)
 
 
+def test_dashboard_derives_span_durations_from_timestamps():
+    state = build_dashboard_state([
+        {
+            "event_type": "otel_span",
+            "data": {
+                "span_id": "turn",
+                "name": "agent.turn",
+                "start_time_ns": 1_000_000_000,
+                "end_time_ns": 2_500_000_000,
+                "duration_ms": 0.0,
+            },
+        },
+        {
+            "event_type": "otel_span",
+            "data": {
+                "span_id": "call",
+                "parent_span_id": "turn",
+                "name": "model.call",
+                "start_time_ns": 2_000_000_000,
+                "end_time_ns": 2_025_500_000,
+                "attributes": {
+                    "provider": "gemini",
+                    "model": "gemini-3.5-flash-lite",
+                    "input_tokens": 120,
+                    "output_tokens": 24,
+                },
+            },
+        },
+    ])
+
+    turn = state["spans"][0]
+    call = turn["children"][0]
+    assert turn["duration_ms"] == pytest.approx(1500.0)
+    assert call["duration_ms"] == pytest.approx(25.5)
+    assert call["attributes"] == {
+        "provider": "gemini",
+        "model": "gemini-3.5-flash-lite",
+        "input_tokens": 120,
+        "output_tokens": 24,
+    }
+
+
 def test_dashboard_loop_result_fallback_handles_total_and_split_tokens():
     total = build_dashboard_state([
         {"event_type": "loop_result", "data": {"total_tokens": "20", "total_cost_usd": "0.2"}},
@@ -122,6 +164,9 @@ def test_dashboard_html_is_modern_offline_and_query_compatible(tmp_path: Path, r
     assert 'id="refresh-button"' in html
     assert 'id="error-banner"' in html
     assert 'id="cards"' in html
+    assert 'id="span-filter-all"' in html
+    assert 'id="span-filter-errors"' in html
+    assert 'id="span-filter-balancer"' in html
     assert "function fmtFixed(value, digits = 2)" in html
     assert "Number.isFinite(numeric) ? numeric : 0" in html
     assert "function escapeHtml(value)" in html
@@ -186,17 +231,27 @@ class Element {
   allText() { return (this.textContent + this.children.map(child => child.allText()).join(' ')).trim(); }
 }
 
+let copiedText = '';
+Object.defineProperty(global, 'navigator', {
+  configurable: true,
+  value: { clipboard: { writeText: async value => { copiedText = value; } } },
+});
 const elements = new Map();
 for (const id of [
   'cards', 'tree', 'activity', 'session', 'session-id', 'transcript-path',
   'status', 'status-label', 'last-updated', 'span-count', 'activity-count',
   'error-banner', 'error-message', 'refresh-button', 'poll-toggle',
+  'span-filter-all', 'span-filter-errors', 'span-filter-balancer',
 ]) elements.set(id, new Element());
+elements.get('span-filter-all').dataset.filter = 'all';
+elements.get('span-filter-errors').dataset.filter = 'errors';
+elements.get('span-filter-balancer').dataset.filter = 'balancer-pacing';
 
 global.document = {
   hidden: false,
   getElementById: id => elements.get(id),
   createElement: () => new Element(),
+  body: new Element(),
   addEventListener() {},
 };
 global.setInterval = () => 0;
@@ -220,6 +275,15 @@ global.__finish = complete;
 global.__timer = delay => timers.get(delay);
 global.__queue = outcome => queued.push(outcome);
 global.__element = id => elements.get(id);
+global.__copiedText = () => copiedText;
+global.__findClass = (node, className) => {
+  if (node.className === className) return node;
+  for (const child of node.children) {
+    const found = global.__findClass(child, className);
+    if (found) return found;
+  }
+  return null;
+};
 globalThis.__dashboardTest = vm.runInThisContext(`(function() { ${script}\n;return { fmtFixed, fmtNumber, escapeHtml, refresh }; })`)();
 global.__assertFormatting = () => {
   const { fmtFixed, fmtNumber, escapeHtml } = __dashboardTest;
@@ -272,7 +336,60 @@ global.__assertFormatting = () => {
     transcript_path: 'C:\\sessions\\<unsafe>&.jsonl',
     usage: { input_tokens: 1200, output_tokens: 8, cost_usd: 0.03, hard_cap_usd: 0.6 },
     totals: { turns: 1, tool_calls: 1, subagents: 0 },
-    spans: [{ name: 'agent.turn', duration_ms: 2.5, status: 'OK', start_time_ns: 1e18, attributes: { agent: 'planner' } }],
+    spans: [
+      {
+        span_id: 'turn-previous',
+        name: 'agent.turn',
+        duration_ms: 900,
+        status: 'OK',
+        start_time_ns: 9e17,
+        attributes: { input_tokens: 800, output_tokens: 6 },
+      },
+      {
+        span_id: 'turn-current',
+        name: 'agent.turn',
+        duration_ms: 1200,
+        status: 'OK',
+        start_time_ns: 1e18,
+        attributes: {
+          agent: 'planner',
+          provider: 'gemini',
+          model: 'gemini-3.5-flash-lite',
+          input_tokens: 1200,
+          output_tokens: 8,
+        },
+        children: [{
+          span_id: 'model-call',
+          name: 'model.call',
+          duration_ms: 25.5,
+          status: 'OK',
+          start_time_ns: 1e18,
+          attributes: {
+            provider: 'gemini',
+            model: 'gemini-3.5-flash-lite',
+            input_tokens: 1200,
+            output_tokens: 8,
+          },
+        }],
+      },
+      {
+        span_id: 'balancer-event',
+        name: 'router.balancer',
+        duration_ms: 3,
+        status: 'ERROR',
+        start_time_ns: 1e18,
+        error_message: 'Rate limit encountered',
+        attributes: { category: 'balancer', message: 'Rate limit encountered' },
+      },
+      {
+        span_id: 'pacing-event',
+        name: 'router.pacing',
+        duration_ms: 4,
+        status: 'OK',
+        start_time_ns: 1e18,
+        attributes: { category: 'pacing', message: 'Pacing request' },
+      },
+    ],
     updated_at_ns: 1e18,
   } });
   await refresh(true);
@@ -283,8 +400,83 @@ global.__assertFormatting = () => {
   assert.equal(__element('transcript-path').innerHTML.includes('<unsafe>'), false);
   assert.equal(__element('cards').children[0].allText().includes('1,200'), true);
   assert.equal(__element('cards').children[2].allText().includes('$0.0300'), true);
-  assert.equal(__element('tree').children.length, 1);
+  assert.equal(__element('tree').children.length, 4);
+  assert.equal(__element('span-count').textContent, '5 spans');
+  assert.match(__element('tree').allText(), /1.20 s/);
+  assert.match(__element('tree').allText(), /provider · gemini/);
+  assert.match(__element('tree').allText(), /model · gemini-3.5-flash-lite/);
+  assert.match(__element('tree').allText(), /in · 1,200/);
+  assert.match(__element('tree').allText(), /Δ input \+400/);
+  assert.equal(__element('tree').children[0].open, false);
+  const copyButton = __findClass(__element('tree'), 'span-copy');
+  assert.ok(copyButton);
+  let defaultPrevented = false;
+  let propagationStopped = false;
+  copyButton.listeners.click({
+    preventDefault() { defaultPrevented = true; },
+    stopPropagation() { propagationStopped = true; },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(defaultPrevented, true);
+  assert.equal(propagationStopped, true);
+  assert.equal(__element('tree').children[0].open, false);
+  assert.equal(copyButton.textContent, 'Copied');
+  assert.equal(JSON.parse(__copiedText()).span_id, 'turn-previous');
   assert.equal(__element('activity').children.length, 1);
+
+  __element('span-filter-errors').listeners.click();
+  assert.equal(__element('span-count').textContent, '1 of 5 spans');
+  assert.equal(__element('tree').children.length, 1);
+  assert.match(__element('tree').allText(), /Rate limit encountered/);
+  __element('span-filter-balancer').listeners.click();
+  assert.equal(__element('span-count').textContent, '2 of 5 spans');
+  assert.equal(__element('tree').children.length, 2);
+  assert.match(__element('tree').allText(), /Pacing request/);
+  __element('span-filter-all').listeners.click();
+  assert.equal(__element('span-count').textContent, '5 spans');
+
+  const firstRoot = __element('tree').children[0];
+  firstRoot.open = true;
+  firstRoot.listeners.toggle();
+  const changedPayload = {
+    session_id: 'session',
+    transcript_path: 'session.jsonl',
+    usage: { input_tokens: 801 },
+    totals: { turns: 1 },
+    spans: [{
+      span_id: 'turn-previous',
+      name: 'agent.turn',
+      duration_ms: 900,
+      status: 'OK',
+      start_time_ns: 9e17,
+      attributes: { input_tokens: 801 },
+    }],
+    updated_at_ns: 1e18,
+  };
+  __queue({ payload: changedPayload });
+  await refresh();
+  const expandedRoot = __element('tree').children[0];
+  assert.notEqual(expandedRoot, firstRoot);
+  assert.equal(expandedRoot.open, true);
+
+  expandedRoot.open = false;
+  expandedRoot.listeners.toggle();
+  const closedPayload = {
+    ...changedPayload,
+    usage: { input_tokens: 802 },
+    spans: [{
+      ...changedPayload.spans[0],
+      attributes: { input_tokens: 802 },
+    }],
+  };
+  __queue({ payload: closedPayload });
+  await refresh();
+  const closedRoot = __element('tree').children[0];
+  assert.equal(closedRoot.open, false);
+
+  __queue({ payload: { ...closedPayload, updated_at_ns: 1e18 + 1 } });
+  await refresh();
+  assert.equal(__element('tree').children[0], closedRoot);
   console.log('dashboard frontend checks passed');
   __finish();
 })().catch(error => { console.error(error); process.exitCode = 1; __finish(); });

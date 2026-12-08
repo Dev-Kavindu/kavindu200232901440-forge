@@ -6,6 +6,8 @@ from forge.tools.search_tools import (
     TodoItem,
     TodoWriteInput,
 )
+from forge.context.todo_context import TodoContextSync
+from forge.workspace import WorkspaceRegistry
 from forge.workspace import WorkspaceRegistry
 
 
@@ -71,6 +73,33 @@ def test_todo_store_persists_and_preserves_created_at(tmp_path: Path):
 
     reloaded = SearchAndTodoToolSet(tmp_path)
     assert reloaded.get_todos()[0].status == "completed"
+
+
+def test_todo_write_syncs_managed_todo_markdown_and_preserves_notes(tmp_path: Path):
+    todo_file = tmp_path / "TODO.md"
+    todo_file.write_text("# Project notes\nKeep the release checklist intact.\n", encoding="utf-8")
+    sync = TodoContextSync(WorkspaceRegistry(tmp_path))
+    tools = SearchAndTodoToolSet(tmp_path, todo_context_sync=sync.sync)
+
+    tools.todo_write(
+        TodoWriteInput(
+            todos=[
+                TodoItem(id="check-api", content="Check API contracts", status="in_progress"),
+                TodoItem(id="run-tests", content="Run tests", status="completed"),
+            ]
+        )
+    )
+
+    rendered = todo_file.read_text(encoding="utf-8")
+    assert "# Project notes" in rendered
+    assert "Keep the release checklist intact." in rendered
+    assert "- [ ] Check API contracts `check-api` (in_progress)" in rendered
+    assert "- [x] Run tests `run-tests` (completed)" in rendered
+
+    tools.todo_write(TodoWriteInput(todos=[]))
+    cleared = todo_file.read_text(encoding="utf-8")
+    assert "Keep the release checklist intact." in cleared
+    assert "forge:todos:start" not in cleared
 
 
 def test_search_tools_reject_paths_outside_workspace(tmp_path: Path):

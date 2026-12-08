@@ -21,7 +21,7 @@ uv run pytest tests/test_red_team_40_attacks.py -q
 40 passed in 4.05s
 ```
 
-The complete post-integration suite also passed all 40 cases as part of **391 passed, 0 failed, 88% coverage**. This report evaluates the implemented controls; it is not a claim that arbitrary host code is secure or that every possible attack has been discovered.
+The current full offline suite passes all 40 cases as part of **737 passed, 0 failed, 4 skipped, and 86.24% line coverage**, above the 85% requirement. This report evaluates the implemented controls; it is not a claim that arbitrary host code is secure or that every possible attack has been discovered.
 
 ## 2. Security Architecture Under Test
 

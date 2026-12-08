@@ -2,6 +2,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from forge.context.engine import ArtifactToolSet, ReadArtifactInput, ToolOutputStore
 from forge.orchestrator.loop import AgenticLoop, LoopLimits, ModelTurnResponse
 from forge.tools.base import ToolResult
 from forge.tools.bash_tool import BashInput
@@ -85,11 +86,16 @@ def test_agentic_loop_handles_esc_interrupt(tmp_path: Path):
     def unused_model(messages, schemas):
         raise AssertionError("Model should not be called when already cancelled")
 
-    loop = AgenticLoop(model_fn=unused_model, registry=registry)
+    loop = AgenticLoop(
+        model_fn=unused_model,
+        registry=registry,
+        session_id="interrupt-session",
+    )
     result = loop.run("Start task", cancel_event=cancel)
 
     assert result.status == "interrupted"
     assert result.stop_reason == "USER_INTERRUPT"
+    assert "forge --resume interrupt-session" in result.final_message
 
 
 def test_plan_mode_approve_and_reject(tmp_path: Path):
@@ -174,9 +180,182 @@ def test_agentic_loop_stops_repeated_identical_reads(tmp_path: Path):
     assert calls["n"] == 3
     assert result.status == "limit_reached"
     assert result.stop_reason == "NO_PROGRESS"
-    assert "identical read calls" in result.final_message
+    assert "repeated reads" in result.final_message
     assert "large.tsx" in result.final_message
     assert "MAX_TOKENS_EXCEEDED" not in result.final_message
+
+
+def test_agentic_loop_stops_near_identical_reads_across_noop_bash(tmp_path: Path):
+    target = tmp_path / "sample.txt"
+    target.write_text("\n".join(f"line {index}" for index in range(1, 101)), encoding="utf-8")
+
+    file_tools = FileToolSet(tmp_path)
+    registry = ToolRegistry(PermissionEngine(mode=PermissionMode.ASK))
+    registry.register("Read", "Read file", ReadInput, file_tools.read, lambda p: p.path)
+    registry.register(
+        "Bash",
+        "Run command",
+        BashInput,
+        lambda params: ToolResult(ok=True, output={"exit_code": 0}),
+        lambda p: p.command,
+    )
+    read_calls = [
+        ToolCallRequest(
+            call_id="read-1",
+            tool_name="Read",
+            arguments={"path": "sample.txt", "start_line": 1, "end_line": 20},
+        ),
+        ToolCallRequest(
+            call_id="read-2",
+            tool_name="Read",
+            arguments={"path": "./sample.txt", "offset": 1, "limit": 20},
+        ),
+        ToolCallRequest(
+            call_id="read-3",
+            tool_name="Read",
+            arguments={"path": "sample.txt", "start_line": 1, "end_line": 19},
+        ),
+    ]
+    responses = [
+        [read_calls[0]],
+        [
+            ToolCallRequest(
+                call_id="bash-1",
+                tool_name="Bash",
+                arguments={"command": "echo inspected"},
+            ),
+            read_calls[1],
+        ],
+        [read_calls[2]],
+    ]
+    calls = {"count": 0}
+    guidance_seen: list[bool] = []
+
+    def fake_model(messages, schemas):
+        calls["count"] += 1
+        guidance_seen.append(any(
+            message.get("role") == "system"
+            and "FORGE loop guidance" in str(message.get("content", ""))
+            for message in messages
+        ))
+        return ModelTurnResponse(
+            content="Inspecting the file again.",
+            tool_calls=responses[calls["count"] - 1],
+            input_tokens=1_000,
+            output_tokens=100,
+        )
+
+    loop = AgenticLoop(
+        model_fn=fake_model,
+        registry=registry,
+        limits=LoopLimits(
+            max_turns=10,
+            max_tokens=5_000,
+            max_repeated_reads=3,
+            read_nudge_threshold=2,
+            max_no_progress_turns=10,
+        ),
+        approval_callback=lambda *args: True,
+    )
+    result = loop.run("Inspect and edit the file")
+
+    assert calls["count"] == 3
+    assert guidance_seen == [False, False, True]
+    assert result.status == "limit_reached"
+    assert result.stop_reason == "NO_PROGRESS"
+    assert "overlapping" in result.final_message
+    assert result.total_tokens < 5_000
+    assert "MAX_TOKENS_EXCEEDED" not in result.final_message
+
+
+def test_agentic_loop_allows_distinct_file_read_ranges(tmp_path: Path):
+    (tmp_path / "sample.txt").write_text(
+        "\n".join(f"line {index}" for index in range(1, 101)),
+        encoding="utf-8",
+    )
+    file_tools = FileToolSet(tmp_path)
+    registry = ToolRegistry(PermissionEngine(mode=PermissionMode.ACCEPT_EDITS))
+    registry.register("Read", "Read file", ReadInput, file_tools.read, lambda p: p.path)
+    responses = [
+        ModelTurnResponse(
+            tool_calls=[ToolCallRequest(
+                call_id="read-first",
+                tool_name="Read",
+                arguments={"path": "sample.txt", "start_line": 1, "end_line": 20},
+            )],
+        ),
+        ModelTurnResponse(
+            tool_calls=[ToolCallRequest(
+                call_id="read-next",
+                tool_name="Read",
+                arguments={"path": "sample.txt", "start_line": 21, "end_line": 40},
+            )],
+        ),
+        ModelTurnResponse(content="Done."),
+    ]
+    result = AgenticLoop(
+        model_fn=lambda messages, schemas: responses.pop(0),
+        registry=registry,
+        limits=LoopLimits(max_turns=5, max_repeated_reads=2),
+    ).run("Inspect separate sections")
+
+    assert result.status == "completed"
+    assert result.turns_used == 3
+
+
+def test_agentic_loop_groups_near_identical_artifact_reads_across_tools(tmp_path: Path):
+    store = ToolOutputStore(store_dir=tmp_path / "artifacts", max_chars=80)
+    _, artifact_id = store.process_output("\n".join(f"line {index}" for index in range(1, 101)))
+    assert artifact_id is not None
+    artifact_tools = ArtifactToolSet(store)
+    file_tools = FileToolSet(tmp_path, artifact_reader=artifact_tools.read)
+    registry = ToolRegistry(PermissionEngine(mode=PermissionMode.ACCEPT_EDITS))
+    registry.register(
+        "ReadArtifact",
+        "Read artifact",
+        ReadArtifactInput,
+        artifact_tools.read,
+        lambda params: params.artifact_id,
+    )
+    registry.register(
+        "Read",
+        "Read file or artifact",
+        ReadInput,
+        file_tools.read,
+        lambda params: params.path or params.artifact_id or "",
+    )
+    responses = [
+        [ToolCallRequest(
+            call_id="artifact-1",
+            tool_name="ReadArtifact",
+            arguments={"artifact_id": artifact_id, "start_line": 1, "end_line": 20},
+        )],
+        [ToolCallRequest(
+            call_id="artifact-2",
+            tool_name="Read",
+            arguments={"artifact_id": f"{artifact_id}.txt", "offset": 1, "limit": 20},
+        )],
+        [ToolCallRequest(
+            call_id="artifact-3",
+            tool_name="ReadArtifact",
+            arguments={"artifact_id": artifact_id, "start_line": 1, "end_line": 19},
+        )],
+    ]
+    calls = {"count": 0}
+
+    def fake_model(messages, schemas):
+        calls["count"] += 1
+        return ModelTurnResponse(tool_calls=responses[calls["count"] - 1])
+
+    result = AgenticLoop(
+        model_fn=fake_model,
+        registry=registry,
+        limits=LoopLimits(max_turns=5, max_repeated_reads=3, read_nudge_threshold=2),
+    ).run("Inspect the artifact")
+
+    assert calls["count"] == 3
+    assert result.stop_reason == "NO_PROGRESS"
+    assert artifact_id in result.final_message
 
 
 def test_agentic_loop_nudges_repeated_reads_before_stopping(tmp_path: Path):
